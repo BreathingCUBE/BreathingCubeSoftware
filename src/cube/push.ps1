@@ -1,5 +1,7 @@
-param([switch]$NoRepl)  # -NoRepl: upload and reset without attaching the REPL
-$port = "COM5"
+# -NoRepl: upload and reset without attaching the REPL
+# -Port:   serial port of the cube, e.g. .\push.ps1 -Port COM5
+param([switch]$NoRepl, [string]$Port = "COM5")
+$port = $Port
 $python = "py"
 $pythonVersion = "-3.14"
 $build = Join-Path $PSScriptRoot "build"
@@ -11,7 +13,7 @@ function Invoke-Mpremote {
 	}
 }
 
-# Precompile everything except main.py and secrets.py to .mpy bytecode.
+# Precompile everything except main.py to .mpy bytecode.
 # Compiling large files on the board grows MicroPython's heap into the
 # system memory the BLE controller needs (BLE start then fails with EIO).
 # Needs: py -3.14 -m pip install "mpy-cross==1.29.*"  (match the firmware)
@@ -49,8 +51,9 @@ if ($precompile) {
 try { Invoke-Mpremote fs rm -r :drivers } catch { Write-Host "(no drivers folder on the board yet)" }
 try { Invoke-Mpremote fs rm :cube_app.py } catch { }
 try { Invoke-Mpremote fs rm :cube_app.mpy } catch { }
+# Wi-Fi was removed, so the board no longer needs the Wi-Fi credentials.
+try { Invoke-Mpremote fs rm :secrets.py } catch { }
 
-Invoke-Mpremote fs cp secrets.py :secrets.py
 if ($precompile) {
 	Invoke-Mpremote fs cp -r (Join-Path $build "drivers") :/
 	Invoke-Mpremote fs cp (Join-Path $build "cube_app.mpy") :cube_app.mpy

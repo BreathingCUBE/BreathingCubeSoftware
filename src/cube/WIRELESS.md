@@ -1,11 +1,12 @@
-# Cube wireless modes (BLE / WIFI / OFF)
+# Cube wireless modes (BLE / OFF)
 
-Set `COMMUNICATION_MODE` at the top of `cube_app.py` (`main.py` is only a tiny launcher). Only one radio runs at a time.
+Set `COMMUNICATION_MODE` at the top of `cube_app.py` (`main.py` is only a tiny launcher).
+Wi-Fi is never used: the old REST client (`NetworkingNode` / `NetworkWorker`) was
+removed and is in git history.
 
 | Mode   | What runs                                        | Main loop            |
 |--------|--------------------------------------------------|----------------------|
 | `BLE`  | `drivers/bleManager.py` (aioble)                 | one asyncio task     |
-| `WIFI` | `NetworkingNode` + `NetworkWorker` (REST client) | plain loop + thread  |
 | `OFF`  | nothing                                          | plain loop           |
 
 BLE mode needs aioble on the board (one time):
@@ -22,10 +23,8 @@ py -3.14 -m mpremote connect COM5 mip install aioble
  BLE write ─> BLEManager._handle_write  │     process_tap_events()
    parse_command() (cubeCommands.py)    │     process_remote_commands()  <- 1 per pass,
    submit_command() -> remote_commands ─┘                                only when no tap pending
-                                              process_network*()  (WIFI only)
                                               apply_command() -> start_session / reset_session /
-                                                                 upload_configSettings  (shared with
-                                                                 taps and the REST sync reply)
+                                                                 upload_configSettings  (shared with taps)
 ```
 
 BLE handlers never touch I2C, flash, or LEDs. They parse bytes and queue a dict.
@@ -73,12 +72,12 @@ Notifications are truncated to MTU-3 bytes; a Read always returns the full value
    advertising (no longer in the scan list) until USB is plugged in again.
 7. While connected, keep tapping. Taps must feel the same as in `OFF` mode.
 
-## Comparing the three modes
+## Comparing the two modes
 
 Same session length, same tap script, same LED colour, for each mode:
 
 1. `PERF_ENABLED = True`, flash, wait for boot, `perf reset` (BLE) or reboot.
-2. Run the script (e.g. 20 double taps, 5 min breathing, 5 BLE commands / REST syncs).
+2. Run the script (e.g. 20 double taps, 5 min breathing, 5 BLE commands).
 3. Read the report: serial output every `PERF_REPORT_MS` on USB, or `perf` over BLE.
 4. Power: measure battery current with a power analyser / PPK2 in series with the
    battery, USB unplugged (USB disables light sleep). Set `PERF_ENABLED = False`
@@ -86,8 +85,8 @@ Same session length, same tap script, same LED colour, for each mode:
 5. For true tap latency set `PERF_PROBE_PIN` to a free GPIO and scope it
    against IMU INT1 (pin 4): INT1 rising -> probe falling = tap to LED command.
 
-Metrics: `late` (loop wake lateness; BLE/Wi-Fi interference shows here),
-`busy`, `tap`, `led`, `cmd`, `ble_conn`, `ble_up`, `ble_link`, `wifi`,
+Metrics: `late` (loop wake lateness; BLE interference shows here),
+`busy`, `tap`, `led`, `cmd`, `ble_conn`, `ble_up`, `ble_link`,
 `cpu%`, `bg%`, `sleep%`, `free`/`free_min` (heap bytes). See `drivers/perfMonitor.py`.
 
 ## Desktop app (DeliberatePracticeTimer)
@@ -111,6 +110,6 @@ into ESP-IDF memory and the BLE controller (~56 KB) no longer fits
 (`ble.active(True)` -> `EIO`). Fixes in place:
 - `push.ps1` precompiles everything to `.mpy` with mpy-cross (match the firmware version).
 - `main.py` switches BLE on before importing `cube_app`, reserving its memory;
-  the app switches it off again on battery / WIFI / OFF.
+  the app switches it off again on battery / OFF.
 - `gc.threshold(GC_THRESHOLD_BYTES)` keeps the heap from growing into the
   released memory, so BLE can start again when USB is plugged back in.

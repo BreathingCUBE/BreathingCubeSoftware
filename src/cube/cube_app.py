@@ -10,7 +10,6 @@ import time
 import esp32
 from machine import ADC, I2C, Pin, PWM, lightsleep, unique_id
 from time import sleep_ms
-# import secrets  # secrets.WIFI_SSID, WIFI_PASSWORD, SERVER_IP, SERVER_PORT
 import json
 
 from drivers.lp5814_ledDriver import LP5814
@@ -18,20 +17,16 @@ from drivers.lp5811_ledDriver import LP5811
 from drivers.piezoElectric import PiezoButton
 from drivers.pomodoroTimer import PomodoroTimer
 from drivers.alarm import Alarm
-# from drivers.networkingNode import NetworkingNode  # adjust import to your actual path/name
-# from drivers.networkWorker import NetworkWorker
 from drivers.batteryMeasurement import BatteryMeasurement 
 from drivers.lsm6dsl import LSM6DSL
 from drivers.dataTransfer import DeviceSettings
 from drivers.perfMonitor import PerfMonitor
 from drivers.lp5814_ledDriver import TIME_MS
-# import socket
 
 # ---- Wireless ----
-# Only one wireless interface runs at a time.
-#   "BLE"  - BLE commands/status via aioble (drivers/bleManager.py). Wi-Fi off.
-#   "WIFI" - the REST client below (NetworkingNode + NetworkWorker). BLE off.
-#   "OFF"  - both radios off, for the longest battery life.
+#   "BLE"  - BLE commands/status via aioble (drivers/bleManager.py).
+#   "OFF"  - radio off, for the longest battery life.
+# Wi-Fi is never used (the old REST client was removed; see git history).
 COMMUNICATION_MODE = "BLE"
 
 # BLE power: the radio runs only while USB-C power is present. On battery
@@ -56,8 +51,8 @@ PERF_ENABLED = False
 PERF_REPORT_MS = 10000      # Print a summary this often, only while on USB. 0 = never.
 PERF_PROBE_PIN = None       # Optional free GPIO pulsed tap->LED, for a scope.
 
-if COMMUNICATION_MODE not in ("BLE", "WIFI", "OFF"):
-    raise ValueError("COMMUNICATION_MODE must be BLE, WIFI or OFF")
+if COMMUNICATION_MODE not in ("BLE", "OFF"):
+    raise ValueError("COMMUNICATION_MODE must be BLE or OFF")
 
 if COMMUNICATION_MODE == "BLE":
     try:
@@ -65,10 +60,6 @@ if COMMUNICATION_MODE == "BLE":
     except ImportError:
         import uasyncio as asyncio
     from drivers.bleManager import BLEManager
-elif COMMUNICATION_MODE == "WIFI":
-    import secrets  # secrets.WIFI_SSID, WIFI_PASSWORD, SERVER_IP, SERVER_PORT
-    from drivers.networkingNode import NetworkingNode
-    from drivers.networkWorker import NetworkWorker
 
 MODE_RESET = "RESET"
 MODE_START = "START"
@@ -93,15 +84,6 @@ IDLE_SLEEP_MS = 1000      # Longest single light sleep.
 USB_DEBOUNCE_MS = 20      # The USB sense pin must hold a new level this long to count.
 BOOT_GRACE_MS = 5000      # Stay awake this long after boot so the board can always be reached.
 
-# ---- Networking (COMMUNICATION_MODE = "WIFI") ----
-WIFI_CONNECT_TIMEOUT_S = 5
-# On battery, turn WiFi off after each request so the cube can light-sleep.
-# On USB, WiFi stays connected so taps report faster.
-WIFI_OFF_ON_BATTERY = True
-# Server reports are queued and only sent once no tap has happened for this
-# long. Sending blocks for seconds, and taps during a send cannot be timed, so
-# this keeps the network out of the way of double taps.
-NETWORK_QUIET_MS = 1000
 # How to read the last two digits of an 8-digit task_color like "#ffaa00ff":
 #   "RGBA" - opacity, as web colour pickers send it; the white LED stays off.
 #   "RGBW" - white LED level.
@@ -138,8 +120,6 @@ class CubeController:
         self.polled_tap_source = None  # TAP_SRC already read by poll_wake_pins().
         self.tap_waiting_for_second = False
         self.first_tap_ms = 0
-        self.last_tap_ms = time.ticks_ms()
-        self.pending_reports = []  # (action, elapsed_seconds, sync) waiting to send
         # Commands from BLE (or any other link), executed by the main loop.
         self.remote_commands = []
         self.last_command_result = None
@@ -166,19 +146,6 @@ class CubeController:
             trigger=Pin.IRQ_RISING | Pin.IRQ_FALLING,
             handler=self.on_usb_sense_irq,
         )
-        # Networking (WIFI mode only). Background thread does all WiFi/HTTP work.
-        self.network_inst = None
-        self.net_worker = None
-        self.sync_in_progress = False
-        if self.comm_mode == "WIFI":
-            self.network_inst = NetworkingNode(
-                secrets.WIFI_SSID,
-                secrets.WIFI_PASSWORD,
-                secrets.SERVER_IP,
-                secrets.SERVER_PORT,
-            )
-            self.net_worker = NetworkWorker(self.network_inst, WIFI_CONNECT_TIMEOUT_S)
-
         # BLE (BLE mode only). Its tasks start in run_async().
         self.ble = None
         if self.comm_mode == "BLE":
@@ -210,7 +177,15 @@ class CubeController:
         # while INT1 is high.)
         self.lsm6dsl_int1 = Pin(4, Pin.IN)
 
-        print("Battery voltage:", self.batteryMeasurement.measure())  # Save power until a measurement is requested.
+                # Enable battery divider MOSFET
+        bat_measure_en = Pin(5, Pin.OUT)
+
+        # For an active-high enable MOSFET
+        bat_measure_en.value(1)
+
+        while(1):
+            print("Battery voltage:", self.batteryMeasurement.measure())  # Save power until a measurement is requested.
+            sleep_ms(1000)
         # self.alarm.bell();
         # self.alarm.wooden_tick_tock()
 
@@ -230,15 +205,8 @@ class CubeController:
                 bluetooth.BLE().active(False)
             except Exception as e:
                 print("BLE off failed:", e)
-        # Wi-Fi is off at boot. Calling WLAN() would initialise the Wi-Fi
-        # driver (and allocate its memory) just to switch it off, which in BLE
-        # mode fails for lack of RAM, so only do it in OFF mode.
-        if self.comm_mode == "OFF":
-            try:
-                import network
-                network.WLAN(network.STA_IF).active(False)
-            except Exception as e:
-                print("WiFi off failed:", e)
+        # Wi-Fi is off at boot and nothing turns it on, so it is left alone
+        # (calling WLAN() would allocate the Wi-Fi driver's memory).
 
     def on_usb_sense_irq(self, pin):
         # self.lp.connected_animation()
@@ -262,8 +230,6 @@ class CubeController:
 
         self.usb_power_present = present
         print("USB VBUS connected" if present else "USB VBUS disconnected")
-        if not present:
-            self.wifi_release()  # Now on battery: drop WiFi so light sleep can run.
         self.update_ble_power()
 
     def update_ble_power(self):
@@ -293,7 +259,6 @@ class CubeController:
             # SINGLE_TAP is only set during the ~11 ms INT1 pulse. A tap read
             # after the pulse shows just its axis bit, which still counts.
             if tap_source & (self.lsm6dsl.TAP_SRC_SINGLE_TAP | self.lsm6dsl.TAP_SRC_AXES):
-                self.last_tap_ms = now  # Holds off queued network sends.
                 self.testNum += 1
                 print("Single tap event:", self.testNum)
 
@@ -357,8 +322,6 @@ class CubeController:
             return False
         if self.usb_power_present:
             return False  # Keep the USB serial port alive for mpremote.
-        if self.network_busy():
-            return False  # Light sleep would freeze the send and drop WiFi.
         if self.ble and self.ble.busy():
             return False  # Light sleep and an active BLE radio do not mix.
         if time.ticks_diff(time.ticks_ms(), self.boot_ms) < BOOT_GRACE_MS:
@@ -396,13 +359,6 @@ class CubeController:
                 return 0
             sleep_time = min(sleep_time, next_event)
 
-        # Do not sleep past the moment queued reports are due to send.
-        if self.pending_reports:
-            wait = self.ms_until_network_due()
-            if wait <= 0:
-                return 0
-            sleep_time = min(sleep_time, wait)
-
         # Do not sleep past the next breathing cue.
         if self.next_breath_cue_ms is not None:
             wait = time.ticks_diff(self.next_breath_cue_ms, time.ticks_ms())
@@ -425,10 +381,19 @@ class CubeController:
         lightsleep(budget)
 
     async def idle_async(self):
-        """idle() for BLE mode: waits by yielding to the BLE tasks.
+        """idle() for BLE mode: waits, then gives the BLE tasks a turn.
 
         Light sleep only happens with the BLE radio off, when no BLE task
         needs to run, so blocking the event loop there is harmless.
+
+        The wait is a plain sleep_ms(), then asyncio.sleep_ms(0). Measured on
+        this firmware: any asyncio wait is rounded up to the 10 ms FreeRTOS
+        tick (asyncio.sleep_ms(10) took 10-19 ms), which halved how often
+        taps were checked. sleep_ms() is precise to ~0.02 ms, and
+        asyncio.sleep_ms(0) runs whichever BLE tasks are ready without
+        waiting for a tick. BLE events that arrive during the sleep are
+        queued by MicroPython and handled on that yield, so BLE replies are
+        delayed by at most LOOP_POLL_MS.
         """
         budget = self.light_sleep_budget()
         if budget == 0:
@@ -437,7 +402,8 @@ class CubeController:
             return
         if budget is None:
             self.perf.will_sleep(LOOP_POLL_MS, False)
-            await asyncio.sleep_ms(LOOP_POLL_MS)
+            sleep_ms(LOOP_POLL_MS)
+            await asyncio.sleep_ms(0)
             return
         self.perf.will_sleep(budget, True)
         lightsleep(budget)
@@ -466,11 +432,9 @@ class CubeController:
         self.start_breath_cues()
         self.timer.set_time(self.stopWatchPresetTime)
         self.timer.start()
-        self.queue_report("start", 0)
         self.comm_state_changed()
 
     def reset_session(self):
-        elapsed_seconds = self.timer.session_elapsed_ms // 1000  # Before reset clears it.
         self.timer.reset()
         self.timer.set_time(self.stopWatchPresetTime)
         self.mode = MODE_RESET
@@ -483,8 +447,6 @@ class CubeController:
         if LIGHTS_ENABLED:
             sleep_ms(max(0, TAP_FEEDBACK_MS - time.ticks_diff(time.ticks_ms(), t)))
             self.lp.shutdown()
-        # Report the reset and pull any new settings (WIFI mode only).
-        self.queue_report("reset", elapsed_seconds, sync=True)
         self.comm_state_changed()
 
     def led_feedback(self, rgbw):
@@ -659,107 +621,6 @@ class CubeController:
         print("LP5811 detected (ACK)")
         return True
 
-    # ---------- Networking (WIFI mode) ----------
-    # All WiFi and HTTP work runs in self.net_worker's background thread, so
-    # nothing here blocks the main loop. Replies come back through
-    # process_network_results(), which runs on the main thread and is the
-    # only place that reacts to them with LEDs or settings.
-    # Every method is a no-op unless COMMUNICATION_MODE == "WIFI".
-
-    def wifi_off_after_send(self):
-        """On battery, turn WiFi off after each send so light sleep can resume."""
-        return WIFI_OFF_ON_BATTERY and not self.usb_power_present
-
-    def wifi_release(self):
-        """On battery, power WiFi down (done by the worker thread)."""
-        if self.net_worker and self.wifi_off_after_send():
-            self.net_worker.wifi_off()
-
-    def queue_report(self, action, elapsed_seconds, sync=False):
-        """Queue a server report; process_network() hands it to the worker."""
-        if self.net_worker:
-            self.pending_reports.append((action, int(elapsed_seconds), sync))
-
-    def ms_until_network_due(self):
-        """Milliseconds until taps have been quiet for NETWORK_QUIET_MS."""
-        return NETWORK_QUIET_MS - time.ticks_diff(time.ticks_ms(), self.last_tap_ms)
-
-    def process_network(self):
-        """Hand queued reports to the worker once tapping has stopped.
-
-        Sending no longer blocks the loop, but the HTTPS handshake still uses
-        a lot of CPU. Starting it only after the double-tap window keeps tap
-        timing accurate.
-        """
-        if not self.pending_reports:
-            return
-        if self.tap_waiting_for_second or self.lsm6dsl_irq_pending:
-            return
-        if self.ms_until_network_due() > 0:
-            return
-
-        while self.pending_reports:
-            action, elapsed_seconds, sync = self.pending_reports.pop(0)
-            if sync:
-                print("Syncing with server...")
-                if LIGHTS_ENABLED:
-                    self.lp.loading_animation()
-                self.sync_in_progress = True
-            self.perf.wifi_sent()
-            self.net_worker.send(
-                {
-                    "task": self.task,
-                    "action": action,
-                    "elapsed_seconds": elapsed_seconds,
-                },
-                self.stopWatchPresetTime,
-                sync=sync,
-                wifi_off_after=self.wifi_off_after_send(),
-            )
-
-    def process_network_results(self):
-        """React to finished sends (main thread only: LEDs, settings)."""
-        if not self.net_worker:
-            return
-        for action, sync, reply in self.net_worker.take_results():
-            self.perf.wifi_done(reply is not None)
-            if reply is None:
-                print(action, "was not delivered; continuing offline")
-            else:
-                print("RECEIVED", reply)
-
-            if not sync:
-                continue
-
-            # Reset/boot sync: replace the loading animation with the result.
-            self.sync_in_progress = False
-            if LIGHTS_ENABLED:
-                self.lp.stop_cmd()
-            if reply is not None:
-                self.upload_configSettings(reply)
-                self.controller_success_animation()
-            else:
-                self.controller_error_animation()
-
-    def network_busy(self):
-        """True while reports are queued, sending, or WiFi is still on."""
-        if not self.net_worker:
-            return False
-        return (bool(self.pending_reports)
-                or not self.net_worker.idle()
-                or self.network_inst.wlan.active())
-
-    def init_network(self):
-        """At boot, report in and pull the latest settings from the server.
-
-        Runs in the background; the loading animation shows until the reply
-        arrives, then green (success) or red (failed).
-        """
-        # elapsed_seconds=1 matches what the old code sent at boot.
-        self.queue_report("reset", 1, sync=True)
-        self.last_tap_ms = time.ticks_add(time.ticks_ms(), -NETWORK_QUIET_MS)  # Send now.
-        self.process_network()
-
     # ---------- Remote commands (BLE, shared application logic) ----------
     # The BLE link only parses bytes and calls submit_command(). Everything
     # that touches LEDs, the timer, I2C or flash happens here, on the main
@@ -884,8 +745,6 @@ class CubeController:
         self.process_tap_events()
         self.process_breath_cues()
         self.process_remote_commands()
-        self.process_network()
-        self.process_network_results()
         self.perf.pass_end()
         self.maybe_report_perf()
 
@@ -900,9 +759,6 @@ class CubeController:
         if self.comm_mode == "BLE":
             asyncio.run(self.run_async())
             return
-        # Last, so its success/fail animation is left to finish playing.
-        if self.net_worker:
-            self.init_network()
         while True:
             self.loop_once()
             self.idle()

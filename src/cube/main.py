@@ -9,7 +9,7 @@
 # controller (~56 KB) no longer fits (ble.active(True) fails with EIO).
 # Switching the controller on *before* loading the app lets it claim its
 # memory first. cube_app turns it straight off again when BLE is not wanted
-# (on battery, or WIFI/OFF mode); a GC threshold then keeps the Python heap
+# (on battery, or OFF mode); a GC threshold then keeps the Python heap
 # from growing into the released memory, so BLE can start again later.
 
 import bluetooth

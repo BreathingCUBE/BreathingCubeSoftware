@@ -1,5 +1,5 @@
 '''
-Lightweight, optional timing instrumentation for comparing BLE / WIFI / OFF.
+Lightweight, optional timing instrumentation for comparing BLE / OFF.
 
 Design rules:
 - With enabled=False every method returns immediately, so the hooks can stay
@@ -23,7 +23,6 @@ What is measured (all on the main loop, using ticks_us):
   ble_conn Advertising start -> connected (ms).
   ble_up   Time to bring the BLE radio up (us). This blocks the CPU.
   ble_link Connection duration (ms).
-  wifi     REST request handed to the worker -> result (ms).
 
 Shares of wall time since the last reset:
   cpu      busy / elapsed
@@ -67,9 +66,9 @@ class Stat:
 
 
 STAT_NAMES = ("late", "busy", "tap", "led", "cmd",
-              "ble_conn", "ble_up", "ble_link", "wifi")
+              "ble_conn", "ble_up", "ble_link")
 UNITS = {"late": "us", "busy": "us", "tap": "us", "led": "us", "cmd": "ms",
-         "ble_conn": "ms", "ble_up": "us", "ble_link": "ms", "wifi": "ms"}
+         "ble_conn": "ms", "ble_up": "us", "ble_link": "ms"}
 MEM_SAMPLE_MS = 1000
 
 
@@ -86,7 +85,6 @@ class PerfMonitor:
         self.probe = None
         if enabled and probe_pin is not None and Pin is not None:
             self.probe = Pin(probe_pin, Pin.OUT, value=0)
-        self._wifi_pending = []
         self.reset()
 
     # ---------- bookkeeping ----------
@@ -178,17 +176,6 @@ class PerfMonitor:
     def add(self, name, value):
         if self.enabled:
             self.stats[name].add(value)
-
-    def wifi_sent(self):
-        if self.enabled:
-            self._wifi_pending.append(time.ticks_ms())
-
-    def wifi_done(self, ok):
-        if not self.enabled:
-            return
-        self.count("wifi_ok" if ok else "wifi_fail")
-        if self._wifi_pending:
-            self.stats["wifi"].add(time.ticks_diff(time.ticks_ms(), self._wifi_pending.pop(0)))
 
     def sample_mem(self):
         self._mem_t = time.ticks_ms()
