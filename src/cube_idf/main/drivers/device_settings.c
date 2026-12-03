@@ -1,0 +1,215 @@
+// device_settings.c - port of drivers/dataTransfer.py (DeviceSettings), using NVS.
+#include "device_settings.h"
+
+#include <stdbool.h>
+#include <string.h>
+
+#include "esp_check.h"
+#include "esp_log.h"
+#include "nvs.h"
+
+static const char *TAG = "settings";
+
+#define NVS_NAMESPACE  "cube"
+
+// Defaults (the SETTINGS dict in dataTransfer.py).
+static const device_settings_t DEFAULT_SETTINGS = {
+    .task = "Nothing",
+    .mode = "RUNNING",
+    .stopWatchPresetTime = 20 * 60,
+    .RGBW = {255, 213, 128, 0},
+    // LP5814 stages: rise, high hold, fall, low hold; code 13 = 4 seconds.
+    // This is the 4-4-4-4 breathing pattern.
+    .animation_pattern = {0x0D, 0x0D, 0x0D, 0x0D},
+    .alarm_type = "nothing",
+    // Until the phone app sends a routine, behave exactly as before:
+    // box breathing for the whole session, stop at the goal.
+    .breathe_time = BREATHE_WHOLE_SESSION,
+    .breath_pattern = BREATH_BOX,
+    .continue_after = false,
+};
+
+void device_settings_copy_text(char *dest, size_t dest_size, const char *src)
+{
+    if (dest_size == 0) {
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= dest_size) {
+        len = dest_size - 1;
+        // Do not cut a multi-byte UTF-8 character in half: step back over
+        // continuation bytes (10xxxxxx) to the start of the character.
+        while (len > 0 && ((unsigned char)src[len] & 0xC0) == 0x80) {
+            len--;
+        }
+    }
+    memcpy(dest, src, len);
+    dest[len] = '\0';
+}
+
+// Read one string; returns false (and leaves dest alone) if missing.
+static bool load_str(nvs_handle_t nvs, const char *key, char *dest, size_t dest_size)
+{
+    char buf[SETTINGS_TASK_MAX_LEN];
+    size_t len = sizeof(buf);
+    if (nvs_get_str(nvs, key, buf, &len) != ESP_OK) {
+        return false;
+    }
+    device_settings_copy_text(dest, dest_size, buf);
+    return true;
+}
+
+// Read a 4-byte array; returns false (and leaves dest alone) if missing.
+static bool load_four(nvs_handle_t nvs, const char *key, uint8_t dest[4])
+{
+    uint8_t buf[4];
+    size_t len = sizeof(buf);
+    if (nvs_get_blob(nvs, key, buf, &len) != ESP_OK || len != sizeof(buf)) {
+        return false;
+    }
+    memcpy(dest, buf, sizeof(buf));
+    return true;
+}
+
+void device_settings_load(device_settings_t *settings)
+{
+    *settings = DEFAULT_SETTINGS;
+
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) {
+        ESP_LOGW(TAG, "No saved settings. Writing defaults.");
+        device_settings_save(settings);
+        return;
+    }
+
+    bool complete = true;
+    complete &= load_str(nvs, "task", settings->task, sizeof(settings->task));
+    complete &= load_str(nvs, "mode", settings->mode, sizeof(settings->mode));
+    complete &= load_str(nvs, "alarm_type", settings->alarm_type, sizeof(settings->alarm_type));
+    complete &= load_four(nvs, "rgbw", settings->RGBW);
+
+    if (nvs_get_u32(nvs, "preset", &settings->stopWatchPresetTime) != ESP_OK ||
+        settings->stopWatchPresetTime == 0) {
+        settings->stopWatchPresetTime = DEFAULT_SETTINGS.stopWatchPresetTime;
+        complete = false;
+    }
+
+    uint8_t pattern[4];
+    if (load_four(nvs, "pattern", pattern) &&
+        pattern[0] <= 15 && pattern[1] <= 15 && pattern[2] <= 15 && pattern[3] <= 15) {
+        memcpy(settings->animation_pattern, pattern, sizeof(pattern));
+    } else {
+        complete = false;
+    }
+
+    // Routine settings from the phone app (missing on cubes flashed before them).
+    if (nvs_get_u32(nvs, "breathe", &settings->breathe_time) != ESP_OK) {
+        settings->breathe_time = DEFAULT_SETTINGS.breathe_time;
+        complete = false;
+    }
+    uint8_t value;
+    if (nvs_get_u8(nvs, "bpattern", &value) == ESP_OK && value < BREATH_PATTERN_COUNT) {
+        settings->breath_pattern = value;
+    } else {
+        complete = false;
+    }
+    if (nvs_get_u8(nvs, "continue", &value) == ESP_OK && value <= 1) {
+        settings->continue_after = value == 1;
+    } else {
+        complete = false;
+    }
+    nvs_close(nvs);
+
+    if (complete) {
+        ESP_LOGI(TAG, "Settings loaded successfully.");
+    } else {
+        ESP_LOGW(TAG, "Some settings were missing; saving defaults for them.");
+        device_settings_save(settings);
+    }
+}
+
+// ---------- Mode slots ----------
+
+// Stored as one NVS blob with a format number, so a future layout change can
+// tell old data apart instead of misreading it.
+#define MODES_FORMAT  1
+
+typedef struct {
+    uint8_t format;
+    mode_slots_t modes;
+} stored_modes_t;
+
+void mode_slots_load(mode_slots_t *modes, const device_settings_t *current)
+{
+    memset(modes, 0, sizeof(*modes));
+    nvs_handle_t nvs;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK) {
+        stored_modes_t stored;
+        size_t len = sizeof(stored);
+        const esp_err_t err = nvs_get_blob(nvs, "modes", &stored, &len);
+        nvs_close(nvs);
+        if (err == ESP_OK && len == sizeof(stored) && stored.format == MODES_FORMAT &&
+            stored.modes.active < MODE_SLOTS) {
+            *modes = stored.modes;
+            for (int i = 0; i < MODE_SLOTS; i++) {
+                modes->slots[i].task[SETTINGS_TASK_MAX_LEN - 1] = '\0';
+                if (modes->slots[i].breath_pattern >= BREATH_PATTERN_COUNT) {
+                    modes->slots[i].breath_pattern = BREATH_BOX;
+                }
+            }
+            ESP_LOGI(TAG, "Mode slots loaded (active %u, version %lu).", modes->active,
+                     (unsigned long)modes->version);
+            return;
+        }
+    }
+    // First time: the cube's current settings become slot 0.
+    mode_slot_t *slot = &modes->slots[0];
+    slot->used = true;
+    device_settings_copy_text(slot->task, sizeof(slot->task), current->task);
+    slot->goal = current->stopWatchPresetTime;
+    slot->breathe_time = current->breathe_time;
+    memcpy(slot->rgbw, current->RGBW, sizeof(slot->rgbw));
+    slot->breath_pattern = current->breath_pattern;
+    slot->continue_after = current->continue_after;
+    modes->active = 0;
+    modes->version = 1;
+    ESP_LOGW(TAG, "No mode slots saved; slot 1 = current settings.");
+    mode_slots_save(modes);
+}
+
+esp_err_t mode_slots_save(const mode_slots_t *modes)
+{
+    stored_modes_t stored = {.format = MODES_FORMAT, .modes = *modes};
+    nvs_handle_t nvs;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs), TAG, "open");
+    esp_err_t err = nvs_set_blob(nvs, "modes", &stored, sizeof(stored));
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Saving mode slots failed: %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t device_settings_save(const device_settings_t *settings)
+{
+    nvs_handle_t nvs;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs), TAG, "open");
+
+    esp_err_t err = nvs_set_str(nvs, "task", settings->task);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "mode", settings->mode);
+    if (err == ESP_OK) err = nvs_set_str(nvs, "alarm_type", settings->alarm_type);
+    if (err == ESP_OK) err = nvs_set_u32(nvs, "preset", settings->stopWatchPresetTime);
+    if (err == ESP_OK) err = nvs_set_blob(nvs, "rgbw", settings->RGBW, 4);
+    if (err == ESP_OK) err = nvs_set_blob(nvs, "pattern", settings->animation_pattern, 4);
+    if (err == ESP_OK) err = nvs_set_u32(nvs, "breathe", settings->breathe_time);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "bpattern", settings->breath_pattern);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "continue", settings->continue_after ? 1 : 0);
+    if (err == ESP_OK) err = nvs_commit(nvs);
+    nvs_close(nvs);
+
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Save failed: %s", esp_err_to_name(err));
+    }
+    return err;
+}

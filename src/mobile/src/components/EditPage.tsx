@@ -1,0 +1,452 @@
+/**
+ * Edit (swipe up from home): the settings of the routine on screen, and
+ * whether it is one of the cube's 5 modes. Changes save by themselves; there
+ * is no Save button. A routine on the cube is updated there shortly after a
+ * change. Each mode on the cube has its own colour, so colours taken by the
+ * other modes can't be picked while this routine is on the cube.
+ */
+
+import { useEffect, useRef, useState } from 'react';
+import { Pressable, ScrollView, StyleSheet, Text, TextInput, View, type ScrollViewInstance } from 'react-native';
+
+import { SwapSheet, type SlotView } from '@/components/CubeModes';
+import { Check, Chevron } from '@/components/icons';
+import { GlowCube } from '@/components/GlowCube';
+import { CUBE_SLOTS } from '@/lib/cubeModes';
+import { confirmAction } from '@/lib/dialog';
+import { PALETTE, PALETTE_NAMES, TASK_NAME_MAX, displayColor, normalizeColor } from '@/lib/protocol';
+import {
+  MAX_GOAL_MINUTES, MIN_GOAL_MINUTES, PATTERNS, PATTERN_ORDER, displayName, type BreathPattern, type Routine,
+} from '@/lib/routines';
+import { colors, type } from '@/theme';
+
+export interface EditProps {
+  routine: Routine | null; // null on the "New routine" slide
+  compact: boolean; // small screens: tighter spacing
+  onChange: (patch: Partial<Routine>) => void;
+  onDelete: () => void;
+  onCreate: () => void;
+  onDone: () => void;
+  /** The cube's mode slots; null when the cube has none (older firmware) or they are not loaded. */
+  slots: SlotView[] | null;
+  /** Colours used by the other modes on the cube. */
+  takenColors: Set<string>;
+  putOnCube: (id: string, slot?: number) => { note?: string } | null;
+  takeOffCube: (id: string) => boolean;
+}
+
+export function EditPage(props: EditProps) {
+  const { routine, compact, onChange, onDelete, onCreate, onDone, slots } = props;
+  const pad = compact ? 10 : 16;
+  const [cubeNote, setCubeNote] = useState('');
+  const [swapOpen, setSwapOpen] = useState(false);
+  useEffect(() => setCubeNote(''), [routine?.id]);
+
+  const cubeSlot = routine && slots ? slots.findIndex((v) => v.routine?.id === routine.id) : -1;
+  const onCube = cubeSlot >= 0;
+  const used = slots ? slots.filter((v) => v.routine).length : 0;
+  const onlyMode = onCube && used === 1;
+
+  const toggleCube = () => {
+    if (!routine) return;
+    setCubeNote('');
+    if (onCube) {
+      if (!props.takeOffCube(routine.id)) setCubeNote('Your cube needs at least one mode.');
+      return;
+    }
+    const placed = props.putOnCube(routine.id);
+    if (!placed) setSwapOpen(true); // Full: ask which mode to replace.
+    else if (placed.note) setCubeNote(placed.note);
+  };
+
+  const replace = (slot: number) => {
+    setSwapOpen(false);
+    if (!routine) return;
+    const placed = props.putOnCube(routine.id, slot);
+    if (placed?.note) setCubeNote(placed.note);
+  };
+
+  const cubeHelp = cubeNote || (onCube
+    ? onlyMode
+      ? 'Mode 1 of your cube, and its only one: add another before taking this off.'
+      : `Mode ${cubeSlot + 1} of ${CUBE_SLOTS}${slots?.[cubeSlot]?.active ? ', active now' : ''}. On the cube, tap the top and then the side to switch modes.`
+    : used >= CUBE_SLOTS
+      ? `Your cube holds ${CUBE_SLOTS} modes: turning this on asks which one to replace.`
+      : `${used} of ${CUBE_SLOTS} modes on your cube. Turn on to switch to it on the cube with a side tap.`);
+
+  return (
+    <View style={styles.page}>
+      <Pressable onPress={onDone} style={styles.done} accessibilityRole="button" accessibilityLabel="Done editing">
+        <Text style={type.label}>Done</Text>
+        <Chevron direction="down" />
+      </Pressable>
+
+      {!routine ? (
+        <View style={styles.empty}>
+          <Text style={styles.emptyText}>Nothing to edit yet.</Text>
+          <Pressable onPress={onCreate} style={styles.primary} accessibilityRole="button">
+            <Text style={styles.primaryText}>Create routine</Text>
+          </Pressable>
+        </View>
+      ) : (
+        // Scrolls when the settings are taller than the screen (short phones,
+        // laptop browser windows); otherwise it fits and does not move.
+        <ScrollView
+          style={styles.body}
+          contentContainerStyle={[styles.bodyContent, { paddingTop: compact ? 4 : 16 }]}
+          nestedScrollEnabled
+          keyboardShouldPersistTaps="handled"
+          showsVerticalScrollIndicator={false}
+        >
+          <View style={[styles.header, { paddingBottom: compact ? 14 : 24 }]}>
+            <GlowCube color={displayColor(routine.color)} pattern={routine.pattern} size={52} />
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={type.label} nativeID="taskNameLabel">Task name</Text>
+              <TextInput
+                value={routine.name}
+                onChangeText={(name) => onChange({ name })}
+                placeholder="Name this routine"
+                placeholderTextColor={colors.faint}
+                maxLength={TASK_NAME_MAX}
+                returnKeyType="done"
+                accessibilityLabelledBy="taskNameLabel"
+                accessibilityLabel="Task name"
+                style={styles.name}
+              />
+            </View>
+          </View>
+
+          {slots ? (
+            <Pressable
+              onPress={toggleCube}
+              disabled={onlyMode}
+              style={[styles.section, styles.check, { paddingVertical: pad - 4 }]}
+              accessibilityRole="checkbox"
+              accessibilityState={{ checked: onCube, disabled: onlyMode }}
+            >
+              <View style={{ flex: 1, gap: 4 }}>
+                <Text style={styles.rowText}>On your cube</Text>
+                <Text style={styles.help}>{cubeHelp}</Text>
+              </View>
+              <View style={[styles.box, onCube && { backgroundColor: colors.text, borderColor: colors.text }, onlyMode && { opacity: 0.5 }]}>
+                {onCube ? <Check color="#000000" size={11} /> : null}
+              </View>
+            </Pressable>
+          ) : null}
+
+          <Section pad={pad} label="Light colour">
+            <View style={styles.swatches}>
+              {PALETTE.map((c, i) => {
+                const on = normalizeColor(routine.color) === c;
+                // Another mode on the cube has this colour.
+                const taken = onCube && !on && props.takenColors.has(c);
+                const name = PALETTE_NAMES[i] ?? c;
+                return (
+                  <Pressable
+                    key={c}
+                    onPress={() => onChange({ color: c })}
+                    disabled={taken}
+                    style={styles.swatchHit}
+                    accessibilityRole="button"
+                    accessibilityLabel={taken ? `${name}, used by another mode on your cube` : name}
+                    accessibilityState={{ selected: on, disabled: taken }}
+                  >
+                    <View style={[styles.swatchRing, { borderColor: on ? colors.text : 'transparent' }]}>
+                      <View style={[styles.swatch, { backgroundColor: displayColor(c) }, taken && styles.swatchTaken]} />
+                    </View>
+                  </Pressable>
+                );
+              })}
+            </View>
+            {onCube && props.takenColors.size > 0 ? (
+              <Text style={[styles.help, { marginTop: 0 }]}>Faded colours belong to other modes on your cube.</Text>
+            ) : null}
+          </Section>
+
+          <Stepper
+            pad={pad}
+            label="Goal time"
+            value={routine.goalMinutes}
+            min={MIN_GOAL_MINUTES}
+            max={MAX_GOAL_MINUTES}
+            onChange={(goalMinutes) => onChange({ goalMinutes, breatheMinutes: Math.min(routine.breatheMinutes, goalMinutes) })}
+          />
+
+          <View style={[styles.section, { paddingVertical: pad - 4 }]}>
+            <Stepper
+              pad={0}
+              bare
+              label="Breathing time"
+              value={routine.breatheMinutes}
+              min={0}
+              max={routine.goalMinutes}
+              onChange={(breatheMinutes) => onChange({ breatheMinutes })}
+            />
+            <View style={styles.bar}>
+              <View style={{ width: `${Math.round((100 * routine.breatheMinutes) / routine.goalMinutes)}%`, backgroundColor: colors.text }} />
+            </View>
+            <Text style={styles.help}>{splitText(routine)}</Text>
+          </View>
+
+          <Section pad={pad} label="Breathing pattern">
+            <PatternPicker value={routine.pattern} onChange={(pattern) => onChange({ pattern })} />
+          </Section>
+
+          <Pressable
+            onPress={() => onChange({ continueAfter: !routine.continueAfter })}
+            style={[styles.section, styles.check, { paddingVertical: pad - 4 }]}
+            accessibilityRole="checkbox"
+            accessibilityState={{ checked: routine.continueAfter }}
+          >
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={styles.rowText}>Continue after timer</Text>
+              <Text style={styles.help}>On: half glow and keep counting, like a stopwatch. Off: the light fades out at the end.</Text>
+            </View>
+            <View style={[styles.box, routine.continueAfter && { backgroundColor: colors.text, borderColor: colors.text }]}>
+              {routine.continueAfter ? <Check color="#000000" size={11} /> : null}
+            </View>
+          </Pressable>
+
+          <View style={{ flex: 1 }} />
+          <Pressable
+            onPress={() => confirmAction(`Delete ${displayName(routine)}?`, 'Its past sessions stay in your history.', 'Delete', onDelete)}
+            style={styles.delete}
+            accessibilityRole="button"
+          >
+            <Text style={styles.deleteText}>Delete routine</Text>
+          </Pressable>
+        </ScrollView>
+      )}
+      {routine && slots ? (
+        <SwapSheet
+          visible={swapOpen}
+          name={displayName(routine)}
+          slots={slots}
+          onPick={replace}
+          onCancel={() => setSwapOpen(false)}
+        />
+      ) : null}
+    </View>
+  );
+}
+
+function splitText(r: Routine): string {
+  if (r.breatheMinutes === 0) return `No breathing guide, still light for ${r.goalMinutes} min`;
+  if (r.breatheMinutes >= r.goalMinutes) return 'Breathing guide the whole time';
+  return `Breathe ${r.breatheMinutes} min, then still light for ${r.goalMinutes - r.breatheMinutes} min`;
+}
+
+function Section({ label, pad, children }: { label: string; pad: number; children: React.ReactNode }) {
+  return (
+    <View style={[styles.section, { paddingVertical: pad, gap: 10 }]}>
+      <Text style={type.label}>{label}</Text>
+      {children}
+    </View>
+  );
+}
+
+function Stepper({ label, value, min, max, onChange, pad, bare }: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  onChange: (v: number) => void;
+  pad: number;
+  bare?: boolean;
+}) {
+  return (
+    <View style={[bare ? null : styles.section, styles.stepRow, { paddingVertical: bare ? 0 : pad - 4 }]}>
+      <Text style={styles.rowText}>{label}</Text>
+      <View style={styles.stepper}>
+        <Pressable
+          onPress={() => onChange(Math.max(min, value - 1))}
+          disabled={value <= min}
+          style={styles.stepBtn}
+          accessibilityRole="button"
+          accessibilityLabel={`Less ${label.toLowerCase()}`}
+        >
+          <Text style={[styles.stepSign, value <= min && { color: colors.faint }]}>−</Text>
+        </Pressable>
+        <MinutesInput label={label} value={value} min={min} max={max} onChange={onChange} />
+        <Pressable
+          onPress={() => onChange(Math.min(max, value + 1))}
+          disabled={value >= max}
+          style={styles.stepBtn}
+          accessibilityRole="button"
+          accessibilityLabel={`More ${label.toLowerCase()}`}
+        >
+          <Text style={[styles.stepSign, value >= max && { color: colors.faint }]}>+</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+const CARD_WIDTH = 168;
+const CARD_GAP = 10;
+const PAGE_PADDING = 28; // EditPage body padding; the cards scroll edge to edge.
+
+/**
+ * Swipe through the breathing patterns; tap one to choose it. The chosen card
+ * slides to the middle, so with a mouse (no swiping) tapping the card peeking
+ * in at either edge walks through all of them.
+ */
+function PatternPicker({ value, onChange }: { value: BreathPattern; onChange: (p: BreathPattern) => void }) {
+  const list = useRef<ScrollViewInstance>(null);
+  const width = useRef(0);
+  const opened = useRef(false);
+
+  const centre = (index: number, animated: boolean) => {
+    const x = PAGE_PADDING + index * (CARD_WIDTH + CARD_GAP) + CARD_WIDTH / 2 - width.current / 2;
+    list.current?.scrollTo({ x: Math.max(0, x), animated });
+  };
+
+  // Open with the chosen pattern in the middle (once the row's width is known).
+  const onLayout = (w: number) => {
+    width.current = w;
+    if (opened.current) return;
+    opened.current = true;
+    const index = Math.max(0, PATTERN_ORDER.indexOf(value));
+    setTimeout(() => centre(index, false), 0);
+  };
+
+  return (
+    <ScrollView
+      ref={list}
+      onLayout={(e) => onLayout(e.nativeEvent.layout.width)}
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      snapToInterval={CARD_WIDTH + CARD_GAP}
+      decelerationRate="fast"
+      style={{ marginHorizontal: -PAGE_PADDING }}
+      contentContainerStyle={{ paddingHorizontal: PAGE_PADDING, gap: CARD_GAP }}
+      accessibilityRole="radiogroup"
+    >
+      {PATTERN_ORDER.map((p, index) => {
+        const on = value === p;
+        const info = PATTERNS[p];
+        return (
+          <Pressable
+            key={p}
+            onPress={() => {
+              onChange(p);
+              centre(index, true);
+            }}
+            style={[styles.card, on && styles.cardOn]}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: on }}
+            accessibilityLabel={`${info.label}. ${info.detail}. ${info.why}`}
+          >
+            <View style={styles.cardHead}>
+              <Text style={styles.cardTitle}>{info.label}</Text>
+              {on ? (
+                <View style={styles.cardCheck}>
+                  <Check color="#000000" size={8} weight={1.6} />
+                </View>
+              ) : null}
+            </View>
+            <Text style={styles.cardDetail}>{info.detail}</Text>
+            <Text style={styles.cardWhy} numberOfLines={4}>{info.why}</Text>
+          </Pressable>
+        );
+      })}
+    </ScrollView>
+  );
+}
+
+/**
+ * The minutes can be typed. A typed number inside the allowed range is saved
+ * as you type; anything else is fixed (clamped) when you leave the field.
+ */
+function MinutesInput({ label, value, min, max, onChange }: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  onChange: (v: number) => void;
+}) {
+  const [text, setText] = useState<string | null>(null); // Non-null while typing.
+  const digits = String(max).length;
+
+  const onType = (input: string) => {
+    const clean = input.replace(/[^0-9]/g, '').slice(0, digits);
+    setText(clean);
+    const n = parseInt(clean, 10);
+    if (Number.isFinite(n) && n >= min && n <= max && n !== value) onChange(n);
+  };
+
+  const finish = () => {
+    if (text === null) return;
+    const n = parseInt(text, 10);
+    if (Number.isFinite(n)) {
+      const fixed = Math.max(min, Math.min(max, n));
+      if (fixed !== value) onChange(fixed);
+    }
+    setText(null);
+  };
+
+  return (
+    <View style={styles.valueBox}>
+      <TextInput
+        value={text ?? String(value)}
+        onChangeText={onType}
+        onFocus={() => setText(String(value))}
+        onBlur={finish}
+        onSubmitEditing={finish}
+        keyboardType="number-pad"
+        returnKeyType="done"
+        selectTextOnFocus
+        maxLength={digits}
+        accessibilityLabel={`${label} in minutes, ${min} to ${max}`}
+        style={styles.stepInput}
+      />
+      <Text style={styles.stepUnit}>min</Text>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  page: { flex: 1, backgroundColor: colors.bg },
+  done: { alignSelf: 'center', minHeight: 44, minWidth: 120, alignItems: 'center', justifyContent: 'center', gap: 8, marginTop: 12 },
+  empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: 20, paddingHorizontal: 40 },
+  emptyText: { color: colors.muted, fontSize: 15 },
+  primary: { minHeight: 52, minWidth: 200, borderRadius: 999, backgroundColor: colors.text, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24 },
+  primaryText: { color: '#000000', fontSize: 15, fontWeight: '500' },
+  body: { flex: 1 },
+  bodyContent: { flexGrow: 1, paddingHorizontal: 28 },
+  header: { flexDirection: 'row', alignItems: 'center', gap: 18 },
+  name: { color: colors.text, fontSize: 26, fontWeight: '300', paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border },
+  section: { borderTopWidth: 1, borderTopColor: colors.line },
+  swatches: { flexDirection: 'row', justifyContent: 'space-between' },
+  swatchHit: { width: 34, height: 44, alignItems: 'center', justifyContent: 'center' },
+  swatchRing: { width: 30, height: 30, borderRadius: 15, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
+  swatch: { width: 22, height: 22, borderRadius: 11 },
+  swatchTaken: { opacity: 0.2 },
+  stepRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
+  rowText: { color: colors.text, fontSize: 15 },
+  stepper: { flexDirection: 'row', alignItems: 'center' },
+  stepBtn: { width: 44, height: 44, alignItems: 'center', justifyContent: 'center' },
+  stepSign: { color: colors.text, fontSize: 22, fontWeight: '300' },
+  valueBox: { flexDirection: 'row', alignItems: 'baseline', justifyContent: 'center', gap: 6, minWidth: 72 },
+  stepInput: {
+    // Fixed width: a web text field is ~20 characters wide by default.
+    color: colors.text, fontSize: 17, width: 40, textAlign: 'right', fontVariant: ['tabular-nums'],
+    paddingVertical: 4, paddingHorizontal: 2, borderBottomWidth: 1, borderBottomColor: colors.border,
+  },
+  stepUnit: { color: colors.muted, fontSize: 15 },
+  bar: { flexDirection: 'row', height: 3, borderRadius: 2, overflow: 'hidden', backgroundColor: colors.border, marginTop: 10 },
+  help: { color: colors.muted, fontSize: 12, marginTop: 8 },
+  card: {
+    width: CARD_WIDTH, borderRadius: 16, borderWidth: 1, borderColor: colors.border, padding: 14, gap: 6,
+  },
+  cardOn: { borderColor: colors.text },
+  cardHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 20 },
+  cardTitle: { color: colors.text, fontSize: 15, fontWeight: '500' },
+  cardCheck: { width: 16, height: 16, borderRadius: 8, backgroundColor: colors.text, alignItems: 'center', justifyContent: 'center' },
+  cardDetail: { color: colors.muted, fontSize: 12 },
+  cardWhy: { color: colors.soft, fontSize: 12, lineHeight: 17 },
+  check: { flexDirection: 'row', alignItems: 'center', gap: 16, borderBottomWidth: 1, borderBottomColor: colors.line, minHeight: 64 },
+  box: { width: 24, height: 24, borderRadius: 6, borderWidth: 1.5, borderColor: colors.muted, alignItems: 'center', justifyContent: 'center' },
+  delete: { alignSelf: 'center', minHeight: 44, minWidth: 140, alignItems: 'center', justifyContent: 'center', marginBottom: 20 },
+  deleteText: { color: colors.faint, fontSize: 13 },
+});

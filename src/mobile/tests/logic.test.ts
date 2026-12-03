@@ -1,0 +1,357 @@
+// Plain Node tests for the app's pure logic: `npm test`.
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import {
+  base64ToText, displayColor, focusCommand, formatClock, normalizeColor, parseStatus, presetKey, textToBase64,
+} from '../src/lib/protocol.ts';
+import { SessionTracker } from '../src/lib/sessionTracker.ts';
+import { currentStreak, heatmapWeeks, intensity, totals, type SessionDoc } from '../src/lib/stats.ts';
+
+test('base64 round-trips UTF-8 (ble-plx sends base64)', () => {
+  for (const s of ['stop', '{"cmd":"focus","task_time":1500}', 'Méditation ☯ 冥想', '']) {
+    assert.equal(base64ToText(textToBase64(s)), s);
+  }
+  assert.equal(textToBase64('stop'), Buffer.from('stop').toString('base64'));
+  assert.equal(base64ToText(Buffer.from('héllo').toString('base64')), 'héllo');
+});
+
+test('focus command matches what the cube parses', () => {
+  const cmd = JSON.parse(focusCommand(1500, '  Deep work  ', '#00FF00'));
+  assert.deepEqual(cmd, { cmd: 'focus', task_time: 1500, task_name: 'Deep work', task_color: '#00ff00ff' });
+  assert.equal(JSON.parse(focusCommand(99999)).task_time, 59940); // 999 min limit.
+  assert.equal(JSON.parse(focusCommand(0)).task_time, 1);
+  assert.ok(focusCommand(60, 'x'.repeat(80)).length < 128, 'fits the cube command buffer');
+});
+
+test('status parsing tolerates notifications cut at the MTU', () => {
+  assert.deepEqual(parseStatus('{"mode":"START","preset":90}'), { mode: 'START', preset: 90 });
+  assert.equal(parseStatus('{"mode":"START","pre'), null);
+});
+
+test('colours and preset keys follow the server', () => {
+  assert.equal(normalizeColor('#AABBCC'), '#aabbccff');
+  assert.equal(displayColor('#ffaa00ff'), '#ffaa00');
+  assert.equal(presetKey('  deep work '), 'Deep Work');
+  assert.equal(presetKey("piano's scales"), "Piano'S Scales"); // Same as Python str.title().
+  assert.equal(formatClock(65), '1:05');
+  assert.equal(formatClock(3725), '1:02:05');
+});
+
+test('session tracker records a session ended from the app or the cube', () => {
+  const t = new SessionTracker();
+  t.setColor('#ffaa00ff');
+  const t0 = 1_000_000;
+  assert.equal(t.update({ mode: 'START', task: 'Piano', preset: 600, elapsed: 0 }, t0), null);
+  assert.equal(t.update({ mode: 'START', task: 'Piano', preset: 600, elapsed: 0, last: 'focus: ok' }, t0 + 500), null);
+  const s = t.update({ mode: 'RESET', task: 'Piano', preset: 600, elapsed: 0 }, t0 + 125_000);
+  assert.deepEqual(s, { task: 'Piano', elapsed_time: 125, task_color: '#ffaa00ff', endedAt: t0 + 125_000 });
+});
+
+test('a session that rang counts as its full preset', () => {
+  const t = new SessionTracker();
+  t.update({ mode: 'START', task: 'Read', preset: 60, elapsed: 0 }, 0);
+  t.update({ mode: 'START', task: 'Read', preset: 60, elapsed: 60, done: true }, 65_000);
+  assert.equal(t.update({ mode: 'RESET' }, 200_000)?.elapsed_time, 60);
+});
+
+test('joining mid-session uses the cube elapsed time; tiny sessions are ignored', () => {
+  const t = new SessionTracker();
+  t.update({ mode: 'START', task: 'A', preset: 600, elapsed: 100 }, 50_000);
+  assert.equal(t.update({ mode: 'RESET' }, 70_000)?.elapsed_time, 120);
+  t.update({ mode: 'START', task: 'B', preset: 600, elapsed: 0 }, 0);
+  assert.equal(t.update({ mode: 'RESET' }, 2_000), null);
+});
+
+test('a new focus during a session closes the old one', () => {
+  const t = new SessionTracker();
+  t.update({ mode: 'START', task: 'A', preset: 600, elapsed: 0 }, 0);
+  const ended = t.update({ mode: 'START', task: 'B', preset: 300, elapsed: 0 }, 90_000);
+  assert.equal(ended?.task, 'A');
+  assert.equal(ended?.elapsed_time, 90);
+  assert.equal(t.update({ mode: 'RESET' }, 150_000)?.task, 'B');
+});
+
+test('stats: totals, streak and heatmap', () => {
+  const at = (y: number, m: number, d: number, h = 12) => new Date(y, m - 1, d, h).toISOString().replace('Z', '+00:00');
+  const sessions: SessionDoc[] = [
+    { task: 'A', elapsed_time: 600, timestamp: at(2026, 11, 17) },
+    { task: 'A', elapsed_time: 1800, timestamp: at(2026, 11, 16) },
+    { task: 'B', elapsed_time: 3600, timestamp: at(2026, 11, 15) },
+    { task: 'B', elapsed_time: 60, timestamp: at(2026, 11, 13) },
+  ];
+  assert.deepEqual(totals(sessions), { sessions: 4, hours: 1, minutes: 41 });
+  assert.equal(currentStreak(sessions, new Date(2026, 10, 17, 20)), 3);
+  assert.equal(currentStreak(sessions, new Date(2026, 10, 18, 9)), 3, 'today not done yet still counts');
+  assert.equal(currentStreak(sessions, new Date(2026, 10, 19, 9)), 0);
+  assert.deepEqual([0, 60, 600, 1800, 3600].map(intensity), [0, 1, 2, 3, 4]);
+  const weeks = heatmapWeeks(sessions, 2, new Date(2026, 10, 17)); // Tue 17 Nov 2026
+  assert.equal(weeks.length, 2);
+  assert.equal(weeks[1][0]?.date, '2026-11-16'); // Monday of this week
+  assert.equal(weeks[1][1]?.seconds, 600);
+  assert.equal(weeks[1][2], null); // Future days
+});
+
+// ---------- Redesigned app: routines, "Use on cube", habit stats ----------
+
+import {
+  MAX_COMMAND_BYTES, settingsAnswer, settingsCommand,
+} from '../src/lib/protocol.ts';
+import {
+  fromDoc, makeRoutineId, newRoutine, normalizeRoutine, presetsToRoutines, routineForTask, sortRoutines, toDoc,
+} from '../src/lib/routines.ts';
+import { anyTaskStreak, habitRows, secondsToday, streakOf } from '../src/lib/stats.ts';
+
+test('settings command: only saves (no "cmd"), keys the cube reads, fits the cube buffer', () => {
+  const cmd = JSON.parse(settingsCommand({
+    name: '  Morning ', goalSeconds: 120, color: '#FFAA00', breatheSeconds: 600, pattern: 'box', continueAfter: true,
+  }));
+  assert.equal(cmd.cmd, undefined, 'a "cmd" key would make the cube start a session');
+  assert.equal(cmd.task_name, 'Morning');
+  assert.equal(cmd.task_time, 120);
+  assert.equal(cmd.task_color, '#ffaa00ff');
+  assert.equal(cmd.breathe_time, 120, 'breathing time never exceeds the goal');
+  assert.equal(Number.isInteger(cmd.task_time), true, 'the C firmware only accepts whole numbers');
+  const long = settingsCommand({
+    name: '冥想'.repeat(40), goalSeconds: 59940, color: '#6f00d6ff', breatheSeconds: 59940, pattern: 'coherent', continueAfter: false,
+  });
+  assert.ok(new TextEncoder().encode(long).length <= MAX_COMMAND_BYTES, 'longest command fits MAX_COMMAND_BYTES');
+  assert.equal(JSON.parse(settingsCommand({ name: '   ', goalSeconds: 0, color: '#000000', breatheSeconds: -5, pattern: 'box', continueAfter: true })).task_name, 'Untitled');
+});
+
+test('cube answer: ok only when the cube shows what was sent; stale answers are ignored', () => {
+  const sent = { task_name: 'Morning', task_time: 120 };
+  assert.equal(settingsAnswer({ mode: 'RESET', task: 'Morning', preset: 120, last: 'settings: ok' }, sent), 'ok');
+  assert.equal(settingsAnswer({ mode: 'RESET', task: 'Old', preset: 600, last: 'settings: ok' }, sent), null, 'previous command');
+  assert.equal(settingsAnswer({ mode: 'RESET', task: 'Morning', preset: 120, last: 'start: ok' }, sent), null);
+  assert.equal(settingsAnswer({ mode: 'RESET', task: 'Morning', preset: 120 }, sent), null);
+  assert.equal(settingsAnswer({ mode: 'RESET', task: 'x', preset: 1, last: 'settings: no valid settings' }, sent), 'rejected');
+  assert.equal(settingsAnswer({ mode: 'RESET', task: 'Morn', preset: 120, last: 'settings: ok' }, sent), 'ok', 'name cut by the cube');
+});
+
+test('routines: defaults, limits and Firestore round trip', () => {
+  const r = newRoutine('r1', '2026-12-01T00:00:00.000Z', 'Morning');
+  assert.deepEqual([r.goalMinutes, r.breatheMinutes, r.continueAfter, r.pattern], [2, 2, true, 'box']);
+  const fixed = normalizeRoutine({ ...r, goalMinutes: 0, breatheMinutes: 50, pattern: 'nope' as never, color: 'red' });
+  assert.equal(fixed.goalMinutes, 2, 'goal never below the 2-minute habit');
+  assert.equal(fixed.breatheMinutes, 2);
+  assert.equal(fixed.pattern, 'box');
+  assert.match(fixed.color, /^#[0-9a-f]{8}$/);
+  assert.equal(normalizeRoutine({ ...r, goalMinutes: 500 }).goalMinutes, 500);
+  assert.equal(normalizeRoutine({ ...r, goalMinutes: 5000 }).goalMinutes, 999);
+  const back = fromDoc('r1', toDoc({ ...r, goalMinutes: 10, breatheMinutes: 3, pattern: '478', continueAfter: false }));
+  assert.deepEqual([back.goalMinutes, back.breatheMinutes, back.pattern, back.continueAfter, back.name], [10, 3, '478', false, 'Morning']);
+  assert.equal(fromDoc('x', {}).goalMinutes, 2, 'missing fields get safe defaults');
+  assert.match(makeRoutineId(), /^r[0-9a-z]+$/, 'safe in a Firestore field path');
+});
+
+test('routines: legacy presets convert, order is stable, sessions match by name', () => {
+  const list = presetsToRoutines({ Read: { task_name: 'Read', task_time: 1500, task_color: '#00ff00ff' }, Nap: { task_time: 30 } }, 1_000);
+  assert.equal(list.length, 2);
+  assert.equal(list[0].goalMinutes, 25);
+  assert.equal(list[1].goalMinutes, 2, '30 s preset becomes the 2-minute minimum');
+  assert.notEqual(list[0].id, list[1].id);
+  const sorted = sortRoutines([{ ...list[1], createdAt: 'b' }, { ...list[0], createdAt: 'a' }]);
+  assert.equal(sorted[0].name, 'Read');
+  assert.equal(routineForTask(list, '  read ')?.id, list[0].id);
+  assert.equal(routineForTask(list, 'Other'), undefined);
+});
+
+test('habit stats: 2 minutes counts, streaks allow today to be pending', () => {
+  const at = (y: number, m: number, d: number, h = 12) => new Date(y, m - 1, d, h).toISOString().replace('Z', '+00:00');
+  const routines = [{ id: 'a', name: 'Morning' }, { id: 'b', name: 'Read' }];
+  const sessions = [
+    { task: 'Morning', elapsed_time: 90, timestamp: at(2026, 12, 1, 8), routine_id: 'a' },
+    { task: 'Morning', elapsed_time: 45, timestamp: at(2026, 12, 1, 20), routine_id: 'a' }, // 135 s today: done
+    { task: 'Morning', elapsed_time: 300, timestamp: at(2026, 11, 30) },                    // matched by name
+    { task: 'Morning', elapsed_time: 119, timestamp: at(2026, 11, 29) },                    // 1 s short
+    { task: 'Read', elapsed_time: 600, timestamp: at(2026, 11, 30) },
+    { task: 'Read', elapsed_time: 600, timestamp: at(2026, 11, 29) },
+  ];
+  const today = new Date(2026, 11, 1, 21);
+  const [a, b] = habitRows(sessions, routines, 28, today);
+  assert.equal(a.days.length, 28);
+  assert.equal(a.days[27].date, '2026-12-01');
+  assert.equal(a.todaySeconds, 135);
+  assert.equal(a.doneToday, true);
+  assert.equal(a.streak, 2, 'today + yesterday; the 119 s day breaks it');
+  assert.equal(b.doneToday, false);
+  assert.equal(b.streak, 2, 'today not done yet still keeps the streak');
+  assert.equal(b.lastDoneDaysAgo, 1);
+  assert.equal(anyTaskStreak(sessions, routines, today), 3, 'Read covers the 29th');
+  assert.equal(secondsToday(sessions, today), 135);
+  assert.deepEqual([streakOf([]), streakOf([true, false]), streakOf([true, true, false]), streakOf([false, true, true])], [0, 1, 2, 2]);
+});
+
+test('continue after timer: the time past the goal counts; without it the goal counts', () => {
+  const keep = new SessionTracker();
+  keep.update({ mode: 'START', task: 'Read', preset: 120, elapsed: 0, continue: true }, 0);
+  keep.update({ mode: 'START', task: 'Read', preset: 120, elapsed: 120, done: true, continue: true }, 120_000);
+  assert.equal(keep.update({ mode: 'RESET' }, 300_000)?.elapsed_time, 300, 'kept going to 5 min');
+  const stop = new SessionTracker();
+  stop.update({ mode: 'START', task: 'Read', preset: 120, elapsed: 0, continue: false }, 0);
+  stop.update({ mode: 'START', task: 'Read', preset: 120, elapsed: 120, done: true, continue: false }, 120_000);
+  assert.equal(stop.update({ mode: 'RESET' }, 300_000)?.elapsed_time, 120, 'cube stopped at the goal');
+  const phase = new SessionTracker();
+  phase.update({ mode: 'START', task: 'Read', preset: 600, elapsed: 0 }, 0);
+  assert.equal(phase.update({ mode: 'START', task: 'Read', preset: 600, elapsed: 120, phase: 'still' }, 120_000), null,
+    'switching to still light is not a new session');
+});
+
+// ---------- Breathing patterns must match the cube firmware exactly ----------
+
+import { readFileSync } from 'node:fs';
+
+import { PATTERNS, PATTERN_ORDER } from '../src/lib/routines.ts';
+
+const LP5814_TIME_MS = [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 1000, 2000, 4000, 6000, 8000];
+
+test('every app breathing pattern is exactly what the cube firmware draws', () => {
+  const source = readFileSync(new URL('../../cube_idf/main/cube_app.c', import.meta.url), 'utf8');
+  const firmware = new Map<string, [number, number][]>();
+  const shape = /\[BREATH_\w+\]\s*=\s*\{"(\w+)",\s*\{([\d,\s]+)\},\s*\{([\d,\s]+)\}/g;
+  for (const m of source.matchAll(shape)) {
+    const levels = m[2].split(',').map((s) => Number(s.trim()));
+    const codes = m[3].split(',').map((s) => Number(s.trim()));
+    const steps: [number, number][] = [];
+    for (let i = 0; i < 4; i++) {
+      const seconds = LP5814_TIME_MS[codes[i]] / 1000;
+      if (seconds > 0) steps.push([levels[i + 1] / 100, seconds]);
+    }
+    firmware.set(m[1], steps);
+  }
+  assert.deepEqual([...firmware.keys()].sort(), [...PATTERN_ORDER].sort(), 'same pattern names in app and firmware');
+  for (const name of PATTERN_ORDER) {
+    assert.deepEqual(PATTERNS[name].segments, firmware.get(name), `${name}: same light steps`);
+    assert.ok(PATTERNS[name].segments.length <= 4, `${name}: at most four LP5814 steps`);
+    assert.ok(PATTERNS[name].why.length > 0 && PATTERNS[name].why.length <= 110, `${name}: a short reason`);
+  }
+});
+
+test('a session the cube finished by itself is saved at its goal time', () => {
+  const t = new SessionTracker();
+  t.update({ mode: 'START', task: 'Calm', preset: 300, elapsed: 0, continue: false }, 0);
+  // No "done" START status in between: the cube went straight back to RESET, done=true.
+  const s = t.update({ mode: 'RESET', task: 'Calm', preset: 300, elapsed: 300, done: true, continue: false }, 302_500);
+  assert.equal(s?.elapsed_time, 300);
+  assert.equal(t.running, false);
+});
+
+// ---------- Cube modes (5 slots) and the cube's session log ----------
+
+import {
+  CUBE_SLOTS, UNKNOWN, applySyncStep, cubeSessionDoc, cubeSessionDocId, defaultModes, desiredSlots, emptyModes, fitsCube,
+  mergeSessions, modeCommandBody, modeFields, nextSyncStep, normalizeModes, parseSessionsPage, placeOnCube,
+  removeFromCube, takenColors, type SyncRecord,
+} from '../src/lib/cubeModes.ts';
+import { answerFor, commandWithId } from '../src/lib/protocol.ts';
+
+const routine = (id: string, name: string, color: string) => ({ ...newRoutine(id, id, name), color });
+
+test('answers are matched to their command by id', () => {
+  assert.equal(JSON.parse(commandWithId({ cmd: 'select', slot: 2 }, 17)).id, 17);
+  assert.equal(answerFor({ last: 'mode: ok #17' }, 17), 'ok');
+  assert.equal(answerFor({ last: 'mode: needs task_name, task_color, task_time #9' }, 9), 'needs task_name, task_color, task_time');
+  assert.equal(answerFor({ last: 'mode: ok #170' }, 17), null, 'a different id');
+  assert.equal(answerFor({ last: 'mode: ok' }, 17), null);
+  assert.equal(answerFor({}, 17), null);
+});
+
+test('cube modes: cleaned from Firestore, first setup keeps what the cube shows', () => {
+  assert.deepEqual(normalizeModes(['a', 'gone', 'a', null, 'b', 'extra'], ['a', 'b']), ['a', null, null, null, 'b']);
+  assert.deepEqual(normalizeModes('junk', ['a']), emptyModes());
+  const list = [routine('a', 'Work', '#ffaa00ff'), routine('b', 'Read', '#0000ffff')];
+  assert.deepEqual(defaultModes(list, { task: 'read', slot: 0 }), ['b', null, null, null, null]);
+  assert.deepEqual(defaultModes(list, { task: 'Other', slot: 3 }), [null, null, null, 'a', null]);
+  assert.deepEqual(defaultModes(list, null), ['a', null, null, null, null]);
+  assert.deepEqual(defaultModes([], null), emptyModes());
+});
+
+test('cube modes: free slot, full cube, one colour per mode, the last mode stays', () => {
+  const list = [
+    routine('a', 'A', '#ffaa00ff'), routine('b', 'B', '#ffaa00ff'), routine('c', 'C', '#0000ffff'),
+    routine('d', 'D', '#00ff00ff'), routine('e', 'E', '#ff69b4ff'), routine('f', 'F', '#6f00d6ff'),
+  ];
+  let modes: (string | null)[] = ['a', null, null, null, null];
+  const b = placeOnCube(modes, list, 'b')!;
+  assert.equal(b.slot, 1);
+  assert.equal(b.recolor, '#d65200ff', 'B had the same colour as A: it gets the first free palette colour');
+  modes = b.modes;
+  assert.equal(placeOnCube(modes, list, 'a')?.slot, 0, 'already on the cube: stays in its slot');
+  modes = ['a', 'b', 'c', 'd', 'e'];
+  assert.equal(placeOnCube(modes, list, 'f'), null, 'full: the person must pick one to replace');
+  const swapped = placeOnCube(modes, list, 'f', 2)!;
+  assert.deepEqual(swapped.modes, ['a', 'b', 'f', 'd', 'e']);
+  assert.equal(swapped.recolor, null);
+  assert.ok(takenColors(modes, list, ['c']).has('#ffaa00ff'));
+  assert.ok(!takenColors(modes, list, ['c']).has('#0000ffff'));
+  assert.deepEqual(removeFromCube(['a', 'b', null, null, null], 'a'), [null, 'b', null, null, null]);
+  assert.equal(removeFromCube(['a', null, null, null, null], 'a'), null, 'the cube needs one mode');
+  assert.deepEqual(removeFromCube(['a', null, null, null, null], 'a', 'c'), ['c', null, null, null, null]);
+});
+
+test('mode sync: only what changed, everything after the cube changed, fill before clearing', () => {
+  const list = [routine('a', 'Work', '#ffaa00ff'), routine('b', 'Read', '#0000ffff')];
+  const desired = desiredSlots([null, 'a', null, 'b', null], list);
+  // Unknown cube (no record, or a different mv): fill 1 and 3 first, then clear 0, 2, 4.
+  let record: SyncRecord | null = null;
+  let mv = 5;
+  const order: (number | string)[] = [];
+  for (let i = 0; i < 10; i++) {
+    const step = nextSyncStep(desired, record, mv);
+    if (!step) break;
+    order.push(step.fields === null ? `clear ${step.slot}` : step.slot);
+    record = applySyncStep(record, mv, step, mv + 1);
+    mv += 1;
+  }
+  assert.deepEqual(order, [1, 3, 'clear 0', 'clear 2', 'clear 4']);
+  assert.equal(nextSyncStep(desired, record, mv), null, 'in sync');
+  assert.deepEqual(nextSyncStep(desired, record, mv + 1), { slot: 1, fields: desired[1] }, 'cube changed: resend');
+  // An edit to one routine resends only its slot.
+  const edited = desiredSlots([null, 'a', null, 'b', null], [{ ...list[0], goalMinutes: 30 }, list[1]]);
+  assert.deepEqual(nextSyncStep(edited, record, mv), { slot: 1, fields: edited[1] });
+  assert.equal(nextSyncStep(desiredSlots(emptyModes(), list), null, 1), null, 'never empties the whole cube');
+  assert.equal(applySyncStep(null, 1, { slot: 0, fields: null }, 2).slots[4], UNKNOWN);
+});
+
+test('mode commands carry the routine and fit the cube buffer', () => {
+  const r = { ...routine('a', '冥想'.repeat(40), '#6f00d6ff'), goalMinutes: 999, breatheMinutes: 999, pattern: 'triangle' as const };
+  const body = modeCommandBody({ slot: 4, fields: modeFields(r) });
+  assert.equal(body.cmd, 'mode');
+  assert.equal(body.slot, 4);
+  assert.equal(body.task_time, 59940);
+  assert.equal(body.pattern, 'triangle');
+  assert.ok(fitsCube(body), 'longest mode command fits MAX_COMMAND_BYTES');
+  assert.deepEqual(modeCommandBody({ slot: 2, fields: null }), { cmd: 'mode', slot: 2, clear: true });
+  assert.equal(CUBE_SLOTS, 5);
+});
+
+test('cube sessions become session_history documents with a fixed id', () => {
+  const page = parseSessionsPage(
+    '{"pending":2,"boot":4,"up":11,"clock":true,"s":[{"q":7,"t":1796207160,"u":19,"b":3,"d":120,"n":"Read"},{"q":8,"t":0,"u":5,"b":2,"d":300,"n":"Nap"}]}',
+  )!;
+  assert.equal(page.s.length, 2);
+  assert.equal(parseSessionsPage('{"pending":1,"s":[{"q":1'), null, 'cut off');
+  const list = [routine('r', 'Read', '#0000ff')];
+  const doc = cubeSessionDoc(page.s[0], list);
+  assert.equal(doc.timestamp, new Date(1796207160 * 1000).toISOString().replace('Z', '+00:00'));
+  assert.deepEqual([doc.task, doc.elapsed_time, doc.routine_id, doc.task_color, doc.cube_seq], ['Read', 120, 'r', '#0000ffff', 7]);
+  const unknown = cubeSessionDoc(page.s[1], list, new Date(2026, 11, 2, 9));
+  assert.equal(unknown.time_unknown, true);
+  assert.equal(unknown.routine_id, undefined);
+  assert.equal(cubeSessionDocId('cube-70af0922d484', 7), 'cube-70af0922d484-7');
+  const merged = mergeSessions([doc], [doc, unknown]);
+  assert.equal(merged.length, 2, 'no duplicate when a page is saved twice');
+  assert.ok(merged[0].timestamp >= merged[1].timestamp, 'newest first');
+});
+
+test('the firmware speaks the same mode and session protocol', () => {
+  const commands = readFileSync(new URL('../../cube_idf/main/drivers/cube_commands.c', import.meta.url), 'utf8');
+  for (const key of ['"slot"', '"clear"', '"epoch"', '"upto"', '"id"']) assert.ok(commands.includes(key), `firmware reads ${key}`);
+  const app = readFileSync(new URL('../../cube_idf/main/cube_app.c', import.meta.url), 'utf8');
+  for (const key of ['"q"', '"t"', '"u"', '"b"', '"d"', '"n"', '"pending"', '"mv"', '"slot"', '"clock"']) {
+    assert.ok(app.includes(key), `firmware writes ${key}`);
+  }
+  const settings = readFileSync(new URL('../../cube_idf/main/drivers/device_settings.h', import.meta.url), 'utf8');
+  assert.match(settings, new RegExp(`#define MODE_SLOTS\\s+${CUBE_SLOTS}\\b`), 'same number of slots as the app');
+});

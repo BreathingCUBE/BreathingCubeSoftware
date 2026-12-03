@@ -1,0 +1,61 @@
+rules_version = '2';
+
+// Firestore rules for the Breathing Cube iPhone app (anonymous auth, no login).
+//
+// The Flask server uses the Admin SDK, which ignores these rules, so the web
+// app keeps working unchanged. Publishing this file REPLACES the project's
+// current rules: compare with what is in the Firebase console first and
+// merge anything else you rely on.
+//
+// Trust model: a phone gets access to a profile by pairing with a cube over
+// BLE and reading its ID. Anyone who learns a cube ID can link to that
+// cube's profile. Fine for a course project, not for real users.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function cubeOwner(cubeId) {
+      return get(/databases/$(database)/documents/cubes/$(cubeId)).data['user uid'];
+    }
+
+    // The profile this phone linked to when it paired (devices/{uid}).
+    function canUseProfile(profileUid) {
+      return signedIn() && (
+        request.auth.uid == profileUid ||
+        (exists(/databases/$(database)/documents/devices/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/devices/$(request.auth.uid)).data.profile == profileUid)
+      );
+    }
+
+    // cubes/{cubeId}: { "user uid": profileUid }
+    match /cubes/{cubeId} {
+      allow get: if signedIn();                 // Knowing the ID is the "key".
+      allow list: if false;                     // No browsing other cubes.
+      allow create: if signedIn() && request.resource.data['user uid'] == request.auth.uid;
+      allow update, delete: if false;           // Re-linking is done from the server/console.
+    }
+
+    // devices/{anonUid}: { profile, cube } written by the phone when pairing.
+    match /devices/{deviceUid} {
+      allow read: if signedIn() && request.auth.uid == deviceUid;
+      allow create, update: if signedIn() && request.auth.uid == deviceUid &&
+        cubeOwner(request.resource.data.cube) == request.resource.data.profile;
+      allow delete: if signedIn() && request.auth.uid == deviceUid;
+    }
+
+    // user_profiles/{uid}: presets, current_task (same as the server).
+    match /user_profiles/{profileUid} {
+      allow read, write: if canUseProfile(profileUid);
+    }
+
+    // session_history/{uid}/sessions/{id}: append-only from the phone.
+    match /session_history/{profileUid}/sessions/{sessionId} {
+      allow read, create: if canUseProfile(profileUid);
+      allow update, delete: if false;
+    }
+  }
+}
