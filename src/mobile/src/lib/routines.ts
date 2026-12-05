@@ -8,7 +8,7 @@
  */
 
 // Explicit .ts so the plain-Node unit tests can load this file too (Metro accepts it as well).
-import { MAX_TASK_SECONDS, PALETTE, TASK_NAME_MAX, normalizeColor } from './protocol.ts';
+import { DEFAULT_COLOR, MAX_TASK_SECONDS, TASK_NAME_MAX, normalizeColor } from './protocol.ts';
 
 /** Keys are the names the cube firmware uses (cube_app.c BREATH_SHAPES). */
 export type BreathPattern = 'coherent' | 'sigh' | 'box' | '478' | 'exhale' | 'triangle' | 'energize';
@@ -76,14 +76,26 @@ export const DONE_SECONDS = 120;
 export const MIN_GOAL_MINUTES = 2;
 export const MAX_GOAL_MINUTES = Math.floor(MAX_TASK_SECONDS / 60); // 999
 
+/** 'timer' counts down to the goal; 'stopwatch' counts up until a double tap. */
+export type RoutineMode = 'timer' | 'stopwatch';
+
+/** Stopwatch colour change choices, in minutes (0 = keep one colour). */
+export const COLOR_EVERY_CHOICES = [0, 1, 2, 5, 10, 15, 20, 30, 45, 60];
+export const DEFAULT_COLOR_EVERY_MINUTES = 5;
+
 export interface Routine {
   id: string;
   name: string;
-  goalMinutes: number; // when the cube chimes
+  mode: RoutineMode;
+  goalMinutes: number; // timer: when the cube chimes
   breatheMinutes: number; // breathing guide first (0..goal), then still light
   pattern: BreathPattern;
   color: string; // #rrggbbaa (same format as the cube and the web app)
   continueAfter: boolean; // keep glowing after the chime
+  /** Stopwatch: minutes between colour changes (the next palette colour each time); 0 = never. */
+  colorEveryMinutes: number;
+  /** Stopwatch: a steady light instead of the breathing pattern. */
+  stillLight: boolean;
   createdAt: string; // ISO, used for ordering
 }
 
@@ -95,6 +107,9 @@ export interface RoutineDoc {
   pattern: string;
   color: string;
   continue_after: boolean;
+  mode?: RoutineMode; // missing = timer (routines saved before stopwatch mode)
+  color_every?: number; // seconds
+  still_light?: boolean;
   created_at: string;
 }
 
@@ -112,15 +127,19 @@ export function normalizeRoutine(r: Routine): Routine {
     goalMinutes,
     breatheMinutes: clampInt(r.breatheMinutes, 0, goalMinutes),
     pattern: r.pattern in PATTERNS ? r.pattern : 'box',
-    color: /^#[0-9a-f]{8}$/.test(normalizeColor(r.color ?? '')) ? normalizeColor(r.color) : PALETTE[0],
+    color: /^#[0-9a-f]{8}$/.test(normalizeColor(r.color ?? '')) ? normalizeColor(r.color) : DEFAULT_COLOR,
     continueAfter: r.continueAfter !== false,
+    mode: r.mode === 'stopwatch' ? 'stopwatch' : 'timer',
+    colorEveryMinutes: COLOR_EVERY_CHOICES.includes(r.colorEveryMinutes) ? r.colorEveryMinutes : DEFAULT_COLOR_EVERY_MINUTES,
+    stillLight: r.stillLight === true,
   };
 }
 
 /** A new routine: 2 minutes, all breathing, keep going after the chime. */
 export function newRoutine(id: string, createdAt: string, name = ''): Routine {
   return {
-    id, name, goalMinutes: 2, breatheMinutes: 2, pattern: 'box', color: PALETTE[0], continueAfter: true, createdAt,
+    id, name, mode: 'timer', goalMinutes: 2, breatheMinutes: 2, pattern: 'box', color: DEFAULT_COLOR, continueAfter: true,
+    colorEveryMinutes: DEFAULT_COLOR_EVERY_MINUTES, stillLight: false, createdAt,
   };
 }
 
@@ -138,6 +157,9 @@ export function toDoc(r: Routine): RoutineDoc {
     pattern: n.pattern,
     color: n.color,
     continue_after: n.continueAfter,
+    mode: n.mode,
+    color_every: n.colorEveryMinutes * 60,
+    still_light: n.stillLight,
     created_at: n.createdAt,
   };
 }
@@ -150,8 +172,11 @@ export function fromDoc(id: string, d: Partial<RoutineDoc>): Routine {
     goalMinutes: goal / 60,
     breatheMinutes: (Number(d.breathe_time) || 0) / 60,
     pattern: (d.pattern as BreathPattern) ?? 'box',
-    color: typeof d.color === 'string' ? d.color : PALETTE[0],
+    color: typeof d.color === 'string' ? d.color : DEFAULT_COLOR,
     continueAfter: d.continue_after !== false,
+    mode: d.mode === 'stopwatch' ? 'stopwatch' : 'timer',
+    colorEveryMinutes: d.color_every === undefined ? DEFAULT_COLOR_EVERY_MINUTES : (Number(d.color_every) || 0) / 60,
+    stillLight: d.still_light === true,
     createdAt: typeof d.created_at === 'string' ? d.created_at : '',
   });
 }
@@ -174,11 +199,23 @@ export function presetsToRoutines(
       goalMinutes: goal,
       breatheMinutes: Math.min(goal, 2),
       pattern: 'box',
-      color: p.task_color ?? PALETTE[0],
+      color: p.task_color ?? DEFAULT_COLOR,
       continueAfter: true,
+      mode: 'timer',
+      colorEveryMinutes: DEFAULT_COLOR_EVERY_MINUTES,
+      stillLight: false,
       createdAt: new Date(now + i).toISOString(),
     });
   });
+}
+
+/** A stopwatch with a steady light: no breathing animation. */
+export const showsStillLight = (r: Pick<Routine, 'mode' | 'stillLight'>) => r.mode === 'stopwatch' && r.stillLight;
+
+/** The line under the routine name on home. */
+export function routineSubtitle(r: Pick<Routine, 'mode' | 'stillLight' | 'pattern'>): string {
+  if (r.mode !== 'stopwatch') return PATTERNS[r.pattern].title;
+  return `Stopwatch · ${r.stillLight ? 'still light' : PATTERNS[r.pattern].label.toLowerCase()}`;
 }
 
 /** Name shown on screen and sent to the cube. */

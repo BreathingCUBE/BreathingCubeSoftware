@@ -6,7 +6,7 @@ import {
   base64ToText, displayColor, focusCommand, formatClock, normalizeColor, parseStatus, presetKey, textToBase64,
 } from '../src/lib/protocol.ts';
 import { SessionTracker } from '../src/lib/sessionTracker.ts';
-import { currentStreak, heatmapWeeks, intensity, totals, type SessionDoc } from '../src/lib/stats.ts';
+import { currentStreak, heatmapWeeks, intensity, totals, weekRows, weeksOfHistory, type SessionDoc } from '../src/lib/stats.ts';
 
 test('base64 round-trips UTF-8 (ble-plx sends base64)', () => {
   for (const s of ['stop', '{"cmd":"focus","task_time":1500}', 'Méditation ☯ 冥想', '']) {
@@ -275,7 +275,7 @@ test('cube modes: free slot, full cube, one colour per mode, the last mode stays
   let modes: (string | null)[] = ['a', null, null, null, null];
   const b = placeOnCube(modes, list, 'b')!;
   assert.equal(b.slot, 1);
-  assert.equal(b.recolor, '#d65200ff', 'B had the same colour as A: it gets the first free palette colour');
+  assert.equal(b.recolor, '#ffffffff', 'B had the same colour as A: it gets the first free palette colour');
   modes = b.modes;
   assert.equal(placeOnCube(modes, list, 'a')?.slot, 0, 'already on the cube: stays in its slot');
   modes = ['a', 'b', 'c', 'd', 'e'];
@@ -354,4 +354,86 @@ test('the firmware speaks the same mode and session protocol', () => {
   }
   const settings = readFileSync(new URL('../../cube_idf/main/drivers/device_settings.h', import.meta.url), 'utf8');
   assert.match(settings, new RegExp(`#define MODE_SLOTS\\s+${CUBE_SLOTS}\\b`), 'same number of slots as the app');
+});
+
+test('week view: 7 days per routine, sessions by start time, paging back a week', () => {
+  const today = new Date(2026, 11, 3, 20, 0); // Thursday evening
+  const at = (d: number, h: number, m = 0) => new Date(2026, 11, d, h, m);
+  const iso = (t: Date) => t.toISOString();
+  const routines = [{ id: 'r', name: 'Relax' }];
+  const sessions: SessionDoc[] = [
+    { task: 'Relax', elapsed_time: 300, timestamp: iso(at(3, 7, 30)), source: 'cube' },     // starts 7:30
+    { task: 'Relax', elapsed_time: 60, timestamp: iso(at(3, 18, 1)) },                       // phone: ended 18:01, started 18:00
+    { task: 'relax', elapsed_time: 90, timestamp: iso(at(2, 9, 0)), source: 'cube' },        // 90 s: practised, not done
+    { task: 'Other', elapsed_time: 600, timestamp: iso(at(3, 12, 0)), source: 'cube' },      // not a routine
+    { task: 'Relax', elapsed_time: 200, timestamp: iso(new Date(2026, 10, 26, 8, 0)), source: 'cube' }, // Nov 26
+  ];
+  const [row] = weekRows(sessions, routines, 0, today);
+  assert.equal(row.days.length, 7);
+  assert.equal(row.days[6].date, '2026-12-03');
+  assert.equal(row.days[0].date, '2026-11-27');
+  const t = row.days[6];
+  assert.equal(t.seconds, 360);
+  assert.equal(t.done, true);
+  assert.deepEqual(t.sessions.map((s) => [s.start.getHours(), s.start.getMinutes(), s.seconds]), [[7, 30, 300], [18, 0, 60]]);
+  assert.equal(row.days[5].done, false);
+  assert.equal(row.days[5].seconds, 90);
+  const [prev] = weekRows(sessions, routines, 1, today);
+  assert.equal(prev.days[6].date, '2026-11-26');
+  assert.equal(prev.days[6].seconds, 200);
+  assert.equal(weeksOfHistory(sessions, today), 1);
+  assert.equal(weeksOfHistory([], today), 0);
+});
+
+test('day strip: bars never overlap and stay inside; minutes axis rounds up', async () => {
+  const { spreadBars, axisMaxMinutes } = await import('../src/lib/stats.ts');
+  const xs = spreadBars([290, 292, 295], 8, 3, 300); // three late sessions bunched at the right edge
+  assert.equal(xs.length, 3);
+  for (let i = 1; i < xs.length; i++) assert.ok(xs[i] - xs[i - 1] >= 11, `gap ${xs[i] - xs[i - 1]}`);
+  assert.ok(xs[2] <= 292 && xs[0] >= 0);
+  assert.deepEqual(spreadBars([100], 8, 3, 300), [96]);
+  assert.equal(axisMaxMinutes(4), 5);
+  assert.equal(axisMaxMinutes(12), 15);
+  assert.equal(axisMaxMinutes(0.5), 2);
+});
+
+test('stopwatch modes: commands, storage, and the firmware agree', async () => {
+  const { PALETTE, MAX_COMMAND_BYTES } = await import('../src/lib/protocol.ts');
+  const { toDoc, fromDoc } = await import('../src/lib/routines.ts');
+  const sw = { ...routine('s', 'Study', '#ffffffff'), mode: 'stopwatch' as const, colorEveryMinutes: 10, stillLight: false };
+  const breathe = modeCommandBody({ slot: 0, fields: modeFields(sw) });
+  assert.equal(breathe.stopwatch, true);
+  assert.equal(breathe.color_every, 600);
+  assert.ok((breathe.breathe_time as number) > 0, 'breathes throughout');
+  const still = modeCommandBody({ slot: 0, fields: modeFields({ ...sw, stillLight: true }) });
+  assert.equal(still.breathe_time, 0, 'still light');
+  const timer = modeCommandBody({ slot: 0, fields: modeFields(routine('t', 'Read', '#0000ffff')) });
+  assert.equal(timer.stopwatch, false, 'a timer clears a slot that held a stopwatch');
+  assert.equal(timer.color_every, undefined);
+  const longest = { ...sw, name: '冥想'.repeat(40), goalMinutes: 999, colorEveryMinutes: 60 };
+  assert.ok(fitsCube(modeCommandBody({ slot: 4, fields: modeFields(longest) })), 'longest stopwatch command fits');
+
+  // Saved and read back (and routines saved before stopwatch mode are timers).
+  const back = fromDoc('s', toDoc(sw));
+  assert.deepEqual([back.mode, back.colorEveryMinutes, back.stillLight], ['stopwatch', 10, false]);
+  const old = fromDoc('o', { name: 'Old', goal_time: 600, breathe_time: 60, pattern: 'box', color: '#ffaa00ff', continue_after: true, created_at: '' });
+  assert.equal(old.mode, 'timer');
+
+  // The cube's colour cycle is the app's palette, in the same order, and its buffer the same size.
+  const app = readFileSync(new URL('../../cube_idf/main/cube_app.c', import.meta.url), 'utf8');
+  const block = app.slice(app.indexOf('CYCLE_PALETTE[][4] = {'), app.indexOf('};', app.indexOf('CYCLE_PALETTE[][4] = {')));
+  const cube = [...block.matchAll(/\{0x([0-9a-f]{2}), 0x([0-9a-f]{2}), 0x([0-9a-f]{2}), 0\}/g)].map((m) => `#${m[1]}${m[2]}${m[3]}ff`);
+  assert.deepEqual(cube, PALETTE);
+  const commands = readFileSync(new URL('../../cube_idf/main/drivers/cube_commands.h', import.meta.url), 'utf8');
+  assert.match(commands, new RegExp(`#define MAX_COMMAND_BYTES\\s+${MAX_COMMAND_BYTES}\\b`));
+  const parser = readFileSync(new URL('../../cube_idf/main/drivers/cube_commands.c', import.meta.url), 'utf8');
+  for (const key of ['"stopwatch"', '"color_every"']) assert.ok(parser.includes(key), `firmware reads ${key}`);
+});
+
+test('a stopwatch keeps its own colour, which identifies its mode', () => {
+  const sw = { ...routine('s', 'Study', '#0000ffff'), mode: 'stopwatch' as const };
+  assert.equal(modeCommandBody({ slot: 0, fields: modeFields(sw) }).task_color, '#0000ffff');
+  const blueTimer = routine('t', 'Read', '#0000ffff');
+  assert.ok(takenColors(['s', null, null, null, null], [sw]).has('#0000ffff'), 'its colour is taken');
+  assert.notEqual(placeOnCube(['s', null, null, null, null], [sw, blueTimer], 't')!.recolor, null, 'a blue timer gets another colour');
 });

@@ -20,7 +20,6 @@ import { slotViews } from '@/components/CubeModes';
 import { EditPage } from '@/components/EditPage';
 import { HomePage } from '@/components/HomePage';
 import { StatsPage } from '@/components/StatsPage';
-import { cubeBle } from '@/lib/ble';
 import { takenColors } from '@/lib/cubeModes';
 import { loadCelebratedToday, loadHints, saveCelebratedToday, saveHints, type Hints } from '@/lib/prefs';
 import { anyTaskStreak, habitRows, secondsToday } from '@/lib/stats';
@@ -154,7 +153,7 @@ function Pages() {
   };
 
   const reconnect = () => {
-    cubeBle.requestDevice().catch(() => undefined);
+    cube.reconnect();
   };
 
   const create = () => {
@@ -215,6 +214,8 @@ function Pages() {
               <StatsPage
                 routines={routines}
                 rows={rows}
+                sessions={cube.sessions}
+                now={now}
                 streak={streak}
                 minutesToday={minutesToday}
                 loaded={cube.sessionsLoaded}

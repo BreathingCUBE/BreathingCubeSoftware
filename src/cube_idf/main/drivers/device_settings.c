@@ -118,6 +118,15 @@ void device_settings_load(device_settings_t *settings)
     } else {
         complete = false;
     }
+    if (nvs_get_u8(nvs, "stopwatch", &value) == ESP_OK && value <= 1) {
+        settings->stopwatch = value == 1;
+    } else {
+        complete = false;
+    }
+    if (nvs_get_u32(nvs, "colevery", &settings->color_every) != ESP_OK) {
+        settings->color_every = 0;
+        complete = false;
+    }
     nvs_close(nvs);
 
     if (complete) {
@@ -132,12 +141,60 @@ void device_settings_load(device_settings_t *settings)
 
 // Stored as one NVS blob with a format number, so a future layout change can
 // tell old data apart instead of misreading it.
-#define MODES_FORMAT  1
+// 1: before stopwatch mode (slots without stopwatch / color_every).
+#define MODES_FORMAT  2
 
 typedef struct {
     uint8_t format;
     mode_slots_t modes;
 } stored_modes_t;
+
+// Format 1, read once to keep a cube's modes when its firmware is updated.
+typedef struct {
+    bool used;
+    char task[SETTINGS_TASK_MAX_LEN];
+    uint32_t goal;
+    uint32_t breathe_time;
+    uint8_t rgbw[4];
+    uint8_t breath_pattern;
+    bool continue_after;
+} mode_slot_v1_t;
+
+typedef struct {
+    uint8_t format;
+    struct {
+        uint8_t active;
+        uint32_t version;
+        mode_slot_v1_t slots[MODE_SLOTS];
+    } modes;
+} stored_modes_v1_t;
+
+// Format 1 data -> current layout (timer modes). false if it isn't format 1.
+static bool load_modes_v1(nvs_handle_t nvs, mode_slots_t *modes)
+{
+    stored_modes_v1_t old;
+    size_t len = sizeof(old);
+    if (nvs_get_blob(nvs, "modes", &old, &len) != ESP_OK || len != sizeof(old) || old.format != 1 ||
+        old.modes.active >= MODE_SLOTS) {
+        return false;
+    }
+    modes->active = old.modes.active;
+    modes->version = old.modes.version;
+    for (int i = 0; i < MODE_SLOTS; i++) {
+        const mode_slot_v1_t *o = &old.modes.slots[i];
+        mode_slot_t *n = &modes->slots[i];
+        n->used = o->used;
+        memcpy(n->task, o->task, sizeof(n->task));
+        n->goal = o->goal;
+        n->breathe_time = o->breathe_time;
+        memcpy(n->rgbw, o->rgbw, sizeof(n->rgbw));
+        n->breath_pattern = o->breath_pattern;
+        n->continue_after = o->continue_after;
+        n->stopwatch = false;
+        n->color_every = 0;
+    }
+    return true;
+}
 
 void mode_slots_load(mode_slots_t *modes, const device_settings_t *current)
 {
@@ -147,10 +204,17 @@ void mode_slots_load(mode_slots_t *modes, const device_settings_t *current)
         stored_modes_t stored;
         size_t len = sizeof(stored);
         const esp_err_t err = nvs_get_blob(nvs, "modes", &stored, &len);
-        nvs_close(nvs);
-        if (err == ESP_OK && len == sizeof(stored) && stored.format == MODES_FORMAT &&
-            stored.modes.active < MODE_SLOTS) {
+        bool ok = err == ESP_OK && len == sizeof(stored) && stored.format == MODES_FORMAT &&
+                  stored.modes.active < MODE_SLOTS;
+        bool migrated = false;
+        if (ok) {
             *modes = stored.modes;
+        } else if (load_modes_v1(nvs, &stored.modes)) {
+            *modes = stored.modes;
+            ok = migrated = true;
+        }
+        nvs_close(nvs);
+        if (ok) {
             for (int i = 0; i < MODE_SLOTS; i++) {
                 modes->slots[i].task[SETTINGS_TASK_MAX_LEN - 1] = '\0';
                 if (modes->slots[i].breath_pattern >= BREATH_PATTERN_COUNT) {
@@ -159,6 +223,10 @@ void mode_slots_load(mode_slots_t *modes, const device_settings_t *current)
             }
             ESP_LOGI(TAG, "Mode slots loaded (active %u, version %lu).", modes->active,
                      (unsigned long)modes->version);
+            if (migrated) {
+                ESP_LOGW(TAG, "Mode slots were in the old format; saved in the new one.");
+                mode_slots_save(modes);
+            }
             return;
         }
     }
@@ -171,6 +239,8 @@ void mode_slots_load(mode_slots_t *modes, const device_settings_t *current)
     memcpy(slot->rgbw, current->RGBW, sizeof(slot->rgbw));
     slot->breath_pattern = current->breath_pattern;
     slot->continue_after = current->continue_after;
+    slot->stopwatch = current->stopwatch;
+    slot->color_every = current->color_every;
     modes->active = 0;
     modes->version = 1;
     ESP_LOGW(TAG, "No mode slots saved; slot 1 = current settings.");
@@ -205,6 +275,8 @@ esp_err_t device_settings_save(const device_settings_t *settings)
     if (err == ESP_OK) err = nvs_set_u32(nvs, "breathe", settings->breathe_time);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "bpattern", settings->breath_pattern);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "continue", settings->continue_after ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "stopwatch", settings->stopwatch ? 1 : 0);
+    if (err == ESP_OK) err = nvs_set_u32(nvs, "colevery", settings->color_every);
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
 

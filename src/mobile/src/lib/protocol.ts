@@ -13,11 +13,14 @@ export const SESSIONS_UUID = '6e2a0004-8f3b-4c1a-9b4e-2f1c0b5e7a10';
 
 /** Same palette as the web dashboard (#RRGGBBAA, alpha = opacity). */
 export const PALETTE = [
+  '#ffffffff',
   '#ffaa00ff', '#d65200ff', '#ff69b4ff',
   '#ff92f0ff', '#ff00ffff', '#6f00d6ff',
   '#0000ffff', '#60ffffff', '#00ff00ff',
 ];
-export const PALETTE_NAMES = ['Amber', 'Ember', 'Pink', 'Blush', 'Magenta', 'Violet', 'Blue', 'Cyan', 'Green'];
+export const PALETTE_NAMES = ['White', 'Amber', 'Ember', 'Pink', 'Blush', 'Magenta', 'Violet', 'Blue', 'Cyan', 'Green'];
+/** Colour of a new routine, and of one with no valid colour (Amber, not the first swatch). */
+export const DEFAULT_COLOR = '#ffaa00ff';
 
 /** Name of a palette colour ("Blue"), or the colour itself. */
 export function colorName(color: string): string {
@@ -143,9 +146,8 @@ export function focusCommand(seconds: number, taskName?: string, color?: string)
  * "last":"settings: ok" in Status.
  *
  * task_name / task_time / task_color are what the current firmware reads.
- * breathe_time / pattern / continue are extra keys the firmware ignores
- * today (cube_commands.c read_payload only copies the first three); they are
- * sent so the firmware can adopt them without an app update.
+ * breathe_time / pattern / continue / stopwatch / color_every are the
+ * routine's own settings (cube_commands.h lists them).
  */
 export interface CubeSettings {
   name: string;
@@ -154,21 +156,36 @@ export interface CubeSettings {
   breatheSeconds: number;
   pattern: string;
   continueAfter: boolean;
+  /** Count up with no goal (the goal, breathing time and "continue" are then unused). */
+  stopwatch?: boolean;
+  /** Stopwatch: seconds between colour changes; 0 = never. */
+  colorEverySeconds?: number;
+  /** Stopwatch: steady light instead of breathing. */
+  stillLight?: boolean;
 }
 
 /** Same limit as the firmware's MAX_COMMAND_BYTES. */
-export const MAX_COMMAND_BYTES = 256;
+export const MAX_COMMAND_BYTES = 320;
 
 export function settingsCommand(s: CubeSettings): string {
   const taskTime = Math.max(1, Math.min(MAX_TASK_SECONDS, Math.round(s.goalSeconds)));
-  const body = {
+  const stopwatch = s.stopwatch === true;
+  // A stopwatch breathes throughout (any breathe_time > 0) or shows a still
+  // light (breathe_time 0).
+  const breathe = stopwatch
+    ? (s.stillLight ? 0 : taskTime)
+    : Math.max(0, Math.min(taskTime, Math.round(s.breatheSeconds)));
+  const body: Record<string, unknown> = {
     task_name: (s.name.trim() || 'Untitled').slice(0, TASK_NAME_MAX),
     task_time: taskTime,
     task_color: normalizeColor(s.color),
-    breathe_time: Math.max(0, Math.min(taskTime, Math.round(s.breatheSeconds))),
+    breathe_time: breathe,
     pattern: s.pattern,
     continue: s.continueAfter,
+    // Always sent: a mode command starts from what the slot held before.
+    stopwatch,
   };
+  if (stopwatch) body.color_every = Math.max(0, Math.round(s.colorEverySeconds ?? 0));
   return JSON.stringify(body);
 }
 
@@ -242,7 +259,7 @@ export function normalizeColor(color: string): string {
 
 /** #rrggbbaa -> #rrggbb for drawing on screen. */
 export function displayColor(color: string | undefined): string {
-  const c = normalizeColor(color ?? PALETTE[0]);
+  const c = normalizeColor(color ?? DEFAULT_COLOR);
   return /^#[0-9a-f]{8}$/.test(c) ? c.slice(0, 7) : '#ffaa00';
 }
 

@@ -125,6 +125,9 @@ export function modeFields(r: Routine): string {
     breatheSeconds: r.breatheMinutes * 60,
     pattern: r.pattern,
     continueAfter: r.continueAfter,
+    stopwatch: r.mode === 'stopwatch',
+    colorEverySeconds: r.colorEveryMinutes * 60,
+    stillLight: r.stillLight,
   });
 }
 

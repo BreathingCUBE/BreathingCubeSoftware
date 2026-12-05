@@ -146,6 +146,8 @@ static void payload_clear(settings_payload_t *payload)
     payload->breathe_time_state = FIELD_ABSENT;
     payload->pattern_state = FIELD_ABSENT;
     payload->continue_state = FIELD_ABSENT;
+    payload->stopwatch_state = FIELD_ABSENT;
+    payload->color_every_state = FIELD_ABSENT;
 }
 
 static bool make_focus(cube_command_t *cmd, char *error, size_t error_size)
@@ -298,6 +300,27 @@ static void read_payload(const cJSON *obj, settings_payload_t *payload)
             payload->continue_state = FIELD_VALID;
         } else {
             payload->continue_state = FIELD_WRONG_TYPE;
+        }
+    }
+
+    const cJSON *stopwatch = cJSON_GetObjectItemCaseSensitive(obj, "stopwatch");
+    if (stopwatch != NULL) {
+        if (cJSON_IsBool(stopwatch)) {
+            payload->stopwatch = cJSON_IsTrue(stopwatch);
+            payload->stopwatch_state = FIELD_VALID;
+        } else {
+            payload->stopwatch_state = FIELD_WRONG_TYPE;
+        }
+    }
+
+    const cJSON *every = cJSON_GetObjectItemCaseSensitive(obj, "color_every");
+    if (every != NULL) {
+        const double value = cJSON_IsNumber(every) ? every->valuedouble : NAN;
+        if (isfinite(value) && value == floor(value) && fabs(value) < 9.0e15) {
+            payload->color_every = (int64_t)value;
+            payload->color_every_state = FIELD_VALID;
+        } else {
+            payload->color_every_state = FIELD_WRONG_TYPE;
         }
     }
 }

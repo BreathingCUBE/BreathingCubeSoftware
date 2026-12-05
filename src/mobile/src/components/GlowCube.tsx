@@ -11,9 +11,11 @@ import { PATTERNS, type BreathPattern } from '@/lib/routines';
 
 const SMALL = 0.86;
 
-export function GlowCube({ color, pattern, size = 184, flashKey = 0, flashes = 2, ringKey = 0 }: {
+export function GlowCube({ color, pattern, still = false, size = 184, flashKey = 0, flashes = 2, ringKey = 0 }: {
   color: string; // #rrggbb
   pattern: BreathPattern;
+  /** A steady light (a still-light stopwatch): no breathing. */
+  still?: boolean;
   size?: number;
   /** Change this number to flash the cube `flashes` times. */
   flashKey?: number;
@@ -27,6 +29,10 @@ export function GlowCube({ color, pattern, size = 184, flashKey = 0, flashes = 2
 
   // Breathing: the same steps the cube's light takes (level 0..1 over seconds).
   useEffect(() => {
+    if (still) {
+      scale.setValue(1);
+      return;
+    }
     const ease = Easing.inOut(Easing.sin);
     const steps: Animated.CompositeAnimation[] = [];
     let level = 0;
@@ -45,7 +51,7 @@ export function GlowCube({ color, pattern, size = 184, flashKey = 0, flashes = 2
     const loop = Animated.loop(Animated.sequence(steps));
     loop.start();
     return () => loop.stop();
-  }, [pattern, scale]);
+  }, [pattern, still, scale]);
 
   useEffect(() => {
     if (!flashKey) return;

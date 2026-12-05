@@ -11,6 +11,8 @@ export interface SessionDoc {
   task_color?: string;
   /** Set by the phone app when the task name matches a routine. */
   routine_id?: string;
+  /** 'cube': the session came from the cube's log, and timestamp is its start. */
+  source?: string;
 }
 
 export interface DayTotal {
@@ -222,4 +224,104 @@ export function secondsToday(sessions: SessionDoc[], today: Date = new Date()): 
     if (!Number.isNaN(t.getTime()) && dayKey(t) === key) total += Math.max(0, Number(s.elapsed_time) || 0);
   }
   return total;
+}
+
+// ---------- Week view (stats page: 7 dots, tap one for that day) ----------
+
+export interface DaySession {
+  start: Date;
+  seconds: number;
+}
+
+export interface WeekDay extends HabitDay {
+  sessions: DaySession[]; // earliest first
+}
+
+export interface WeekRow {
+  id: string;
+  days: WeekDay[]; // 7, oldest first
+}
+
+/**
+ * When a session started. Cube sessions store their start; sessions the
+ * phone saved itself store when they ended.
+ */
+export function sessionStart(s: SessionDoc): Date | null {
+  const t = new Date(s.timestamp);
+  if (Number.isNaN(t.getTime())) return null;
+  if (s.source === 'cube') return t;
+  return new Date(t.getTime() - Math.max(0, Number(s.elapsed_time) || 0) * 1000);
+}
+
+/**
+ * The 7 days ending `weeksBack` weeks before today (0 = the last 7 days,
+ * ending today), one row per routine, with each day's sessions. Days are
+ * grouped by the day the session was saved under, like the rest of the stats.
+ */
+export function weekRows(
+  sessions: SessionDoc[], routines: HabitRoutine[], weeksBack = 0, today: Date = new Date(),
+): WeekRow[] {
+  const end = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 7 * weeksBack);
+  const keys = dayList(7, end);
+  const wanted = new Set(keys);
+  const byKey = new Map<string, DaySession[]>(); // routineId|date
+  for (const s of sessions) {
+    const t = new Date(s.timestamp);
+    if (Number.isNaN(t.getTime())) continue;
+    const date = dayKey(t);
+    if (!wanted.has(date)) continue;
+    const id = sessionRoutineId(s, routines);
+    const start = sessionStart(s);
+    if (!id || !start) continue;
+    const k = id + '|' + date;
+    const list = byKey.get(k) ?? [];
+    list.push({ start, seconds: Math.max(0, Number(s.elapsed_time) || 0) });
+    byKey.set(k, list);
+  }
+  return routines.map((r) => ({
+    id: r.id,
+    days: keys.map((date) => {
+      const list = (byKey.get(r.id + '|' + date) ?? []).sort((a, b) => a.start.getTime() - b.start.getTime());
+      const seconds = list.reduce((sum, x) => sum + x.seconds, 0);
+      return { date, seconds, done: seconds >= HABIT_DONE_SECONDS, sessions: list };
+    }),
+  }));
+}
+
+/** How many weeks back the oldest session is (0 = within the last 7 days). */
+export function weeksOfHistory(sessions: SessionDoc[], today: Date = new Date()): number {
+  const day0 = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+  let oldest = day0;
+  for (const s of sessions) {
+    const t = new Date(s.timestamp);
+    if (Number.isNaN(t.getTime())) continue;
+    const d = new Date(t.getFullYear(), t.getMonth(), t.getDate()).getTime();
+    if (d < oldest) oldest = d;
+  }
+  const daysBack = Math.round((day0 - oldest) / 86_400_000);
+  return Math.floor(daysBack / 7);
+}
+
+/** A round top for a minutes axis: the smallest step that fits `minutes`. */
+export function axisMaxMinutes(minutes: number): number {
+  const steps = [2, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240];
+  return steps.find((s) => s >= minutes) ?? Math.ceil(minutes / 60) * 60;
+}
+
+/**
+ * Left edges (px) for same-width bars wanted at `xs` (px, sorted), nudged
+ * apart so each bar keeps a gap of `gap` px from the next and all stay
+ * within `width`. Sessions close in time stay side by side, never merged.
+ */
+export function spreadBars(xs: number[], barWidth: number, gap: number, width: number): number[] {
+  const step = barWidth + gap;
+  const max = Math.max(0, width - barWidth);
+  const out = xs.map((x) => Math.max(0, Math.min(max, x - barWidth / 2)));
+  for (let i = 1; i < out.length; i++) out[i] = Math.max(out[i], out[i - 1] + step);
+  // Pushed past the right edge: pull back from the right.
+  for (let i = out.length - 1; i >= 0; i--) {
+    const limit = i === out.length - 1 ? max : out[i + 1] - step;
+    out[i] = Math.max(0, Math.min(out[i], limit));
+  }
+  return out;
 }

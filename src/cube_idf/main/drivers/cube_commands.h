@@ -34,6 +34,11 @@
 //                     "sigh" (2+1 in, 6 out), "exhale" (4-8), "triangle" (4-4-4),
 //                     "energize" (4-2)
 //       continue      true = keep glowing and counting after task_time
+//       stopwatch     true = count up with no goal (task_time and continue
+//                     are not used): breathe throughout, or still light
+//                     with breathe_time 0, until a double tap
+//       color_every   stopwatch: seconds between colour changes (the next
+//                     palette colour each time); 0 = keep one colour
 //
 //   Modes and sessions (JSON only; any JSON command may carry "id":<int>,
 //   which the result echoes as " #<id>", e.g. "mode: ok #17"):
@@ -51,7 +56,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define MAX_COMMAND_BYTES      256
+#define MAX_COMMAND_BYTES      320   // A stopwatch mode with a 30-character name in 3-byte characters is ~280.
 #define COMMAND_ERROR_MAX_LEN  96
 #define COMMAND_TEXT_MAX_LEN   48   // task_name / task_color text kept from a command.
 
@@ -94,6 +99,10 @@ typedef struct {
     char pattern[16];               // "box", "478" or "coherent". Checked when applied.
     field_state_t continue_state;
     bool continue_after;            // Keep glowing/counting after the goal time.
+    field_state_t stopwatch_state;
+    bool stopwatch;                 // Count up with no goal.
+    field_state_t color_every_state;
+    int64_t color_every;            // Seconds between colour changes (stopwatch). Checked (>= 0) when applied.
 } settings_payload_t;
 
 typedef struct {

@@ -124,6 +124,17 @@ typedef enum {
 // dimmer; 30 % reads as clearly "half" (it is the level the user approved).
 #define OVERTIME_BRIGHTNESS_PERCENT 30
 
+// ---- The 2-minute mark and stopwatch mode ----
+// A session counts (is logged) once it reaches 2 minutes
+// (SESSION_LOG_MIN_SECONDS). Then the cube gives one soft blink in the
+// session colour, so you know without the phone. Timers with a goal of
+// 2 minutes or less skip it: their goal sound says the same.
+#define TWO_MINUTE_BLINK_ENABLED    true
+#define TWO_MINUTE_BLINK_PERCENT    100   // Of the session colour; the blink rises and falls from dark.
+// Stopwatch mode counts up with no goal until a double tap. The timer still
+// needs an end, so it is set this far away (7 days).
+#define STOPWATCH_MAX_SECONDS       (7 * 24 * 3600)
+
 // ---- Sounds (drivers/alarm.c) ----
 #define SOUNDS_ENABLED              true   // Master switch for every sound below.
 // Session start: rising chirp. Session stop: falling chirp.

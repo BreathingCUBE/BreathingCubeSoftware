@@ -30,7 +30,10 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/"
+    "test": "node --test tests/",
+    "build:web": "expo export --platform web",
+    "deploy:web": "expo export --platform web && npx firebase-tools@latest deploy --only hosting",
+    "build:android": "npx eas-cli@latest build --platform android --profile preview"
   },
   "private": true
 }

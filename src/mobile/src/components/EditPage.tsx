@@ -16,7 +16,8 @@ import { CUBE_SLOTS } from '@/lib/cubeModes';
 import { confirmAction } from '@/lib/dialog';
 import { PALETTE, PALETTE_NAMES, TASK_NAME_MAX, displayColor, normalizeColor } from '@/lib/protocol';
 import {
-  MAX_GOAL_MINUTES, MIN_GOAL_MINUTES, PATTERNS, PATTERN_ORDER, displayName, type BreathPattern, type Routine,
+  COLOR_EVERY_CHOICES, MAX_GOAL_MINUTES, MIN_GOAL_MINUTES, PATTERNS, PATTERN_ORDER, displayName, showsStillLight,
+  type BreathPattern, type Routine, type RoutineMode,
 } from '@/lib/routines';
 import { colors, type } from '@/theme';
 
@@ -99,7 +100,7 @@ export function EditPage(props: EditProps) {
           showsVerticalScrollIndicator={false}
         >
           <View style={[styles.header, { paddingBottom: compact ? 14 : 24 }]}>
-            <GlowCube color={displayColor(routine.color)} pattern={routine.pattern} size={52} />
+            <GlowCube color={displayColor(routine.color)} pattern={routine.pattern} still={showsStillLight(routine)} size={52} />
             <View style={{ flex: 1, gap: 4 }}>
               <Text style={type.label} nativeID="taskNameLabel">Task name</Text>
               <TextInput
@@ -114,6 +115,18 @@ export function EditPage(props: EditProps) {
                 style={styles.name}
               />
             </View>
+          </View>
+
+          <View style={[styles.section, { paddingVertical: pad, gap: 10 }]}>
+            <ModeSwitch value={routine.mode} onChange={(mode) => onChange({ mode })} />
+            <Text style={[styles.help, { marginTop: 0 }]}>
+              {routine.mode === 'stopwatch'
+                ? 'Counts up until you double tap the cube.'
+                : 'Counts down to your goal time.'}{' '}
+              {routine.mode === 'timer' && routine.goalMinutes <= MIN_GOAL_MINUTES
+                ? 'A session counts once it reaches 2 minutes, your goal time.'
+                : 'A session counts once it reaches 2 minutes; the cube blinks once to show it.'}
+            </Text>
           </View>
 
           {slots ? (
@@ -163,6 +176,29 @@ export function EditPage(props: EditProps) {
             ) : null}
           </Section>
 
+          {routine.mode === 'stopwatch' ? (
+            <>
+              <ChoiceStepper
+                pad={pad}
+                label="Change colour every"
+                value={routine.colorEveryMinutes}
+                choices={COLOR_EVERY_CHOICES}
+                format={(m) => (m === 0 ? 'Off' : `${m} min`)}
+                help={routine.colorEveryMinutes === 0
+                  ? 'The light stays this colour.'
+                  : `Starts in this colour, then moves to the next colour in the row every ${routine.colorEveryMinutes} min.`}
+                onChange={(colorEveryMinutes) => onChange({ colorEveryMinutes })}
+              />
+              <Section pad={pad} label="Light">
+                <PatternPicker
+                  value={routine.stillLight ? STILL : routine.pattern}
+                  withStill
+                  onChange={(p) => onChange(p === STILL ? { stillLight: true } : { stillLight: false, pattern: p })}
+                />
+              </Section>
+            </>
+          ) : (
+          <>
           <Stepper
             pad={pad}
             label="Goal time"
@@ -189,7 +225,7 @@ export function EditPage(props: EditProps) {
           </View>
 
           <Section pad={pad} label="Breathing pattern">
-            <PatternPicker value={routine.pattern} onChange={(pattern) => onChange({ pattern })} />
+            <PatternPicker value={routine.pattern} onChange={(p) => p !== STILL && onChange({ pattern: p })} />
           </Section>
 
           <Pressable
@@ -206,6 +242,8 @@ export function EditPage(props: EditProps) {
               {routine.continueAfter ? <Check color="#000000" size={11} /> : null}
             </View>
           </Pressable>
+          </>
+          )}
 
           <View style={{ flex: 1 }} />
           <Pressable
@@ -282,6 +320,81 @@ function Stepper({ label, value, min, max, onChange, pad, bare }: {
   );
 }
 
+/** Timer or stopwatch, as two halves of one switch. */
+function ModeSwitch({ value, onChange }: { value: RoutineMode; onChange: (m: RoutineMode) => void }) {
+  const options: { mode: RoutineMode; label: string }[] = [
+    { mode: 'timer', label: 'Timer' },
+    { mode: 'stopwatch', label: 'Stopwatch' },
+  ];
+  return (
+    <View style={styles.modeSwitch} accessibilityRole="radiogroup">
+      {options.map(({ mode, label }) => {
+        const on = value === mode;
+        return (
+          <Pressable
+            key={mode}
+            onPress={() => onChange(mode)}
+            style={[styles.modeOption, on && styles.modeOptionOn]}
+            accessibilityRole="radio"
+            accessibilityState={{ checked: on }}
+          >
+            <Text style={[styles.modeText, on && styles.modeTextOn]}>{label}</Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
+
+/** − value + over a fixed list of choices. */
+function ChoiceStepper({ label, value, choices, format, help, onChange, pad }: {
+  label: string;
+  value: number;
+  choices: number[];
+  format: (v: number) => string;
+  help: string;
+  onChange: (v: number) => void;
+  pad: number;
+}) {
+  const i = Math.max(0, choices.indexOf(value));
+  return (
+    <View style={[styles.section, { paddingVertical: pad - 4 }]}>
+      <View style={styles.stepRow}>
+        <Text style={styles.rowText}>{label}</Text>
+        <View style={styles.stepper}>
+          <Pressable
+            onPress={() => onChange(choices[Math.max(0, i - 1)])}
+            disabled={i === 0}
+            style={styles.stepBtn}
+            accessibilityRole="button"
+            accessibilityLabel={`Less often: ${format(choices[Math.max(0, i - 1)])}`}
+          >
+            <Text style={[styles.stepSign, i === 0 && { color: colors.faint }]}>−</Text>
+          </Pressable>
+          <Text style={styles.choiceValue} accessibilityLiveRegion="polite">{format(value)}</Text>
+          <Pressable
+            onPress={() => onChange(choices[Math.min(choices.length - 1, i + 1)])}
+            disabled={i === choices.length - 1}
+            style={styles.stepBtn}
+            accessibilityRole="button"
+            accessibilityLabel={`Longer: ${format(choices[Math.min(choices.length - 1, i + 1)])}`}
+          >
+            <Text style={[styles.stepSign, i === choices.length - 1 && { color: colors.faint }]}>+</Text>
+          </Pressable>
+        </View>
+      </View>
+      <Text style={styles.help}>{help}</Text>
+    </View>
+  );
+}
+
+/** The "Still light" card of a stopwatch's light picker. */
+const STILL = 'still' as const;
+type PickerValue = BreathPattern | typeof STILL;
+const STILL_CARD = {
+  label: 'Still light', detail: 'Steady glow', why: 'No breathing guide: a calm, constant light while you work.',
+};
+
 const CARD_WIDTH = 168;
 const CARD_GAP = 10;
 const PAGE_PADDING = 28; // EditPage body padding; the cards scroll edge to edge.
@@ -291,7 +404,13 @@ const PAGE_PADDING = 28; // EditPage body padding; the cards scroll edge to edge
  * slides to the middle, so with a mouse (no swiping) tapping the card peeking
  * in at either edge walks through all of them.
  */
-function PatternPicker({ value, onChange }: { value: BreathPattern; onChange: (p: BreathPattern) => void }) {
+function PatternPicker({ value, onChange, withStill = false }: {
+  value: PickerValue;
+  onChange: (p: PickerValue) => void;
+  /** Add a "Still light" card first (stopwatch). */
+  withStill?: boolean;
+}) {
+  const order: PickerValue[] = withStill ? [STILL, ...PATTERN_ORDER] : PATTERN_ORDER;
   const list = useRef<ScrollViewInstance>(null);
   const width = useRef(0);
   const opened = useRef(false);
@@ -306,7 +425,7 @@ function PatternPicker({ value, onChange }: { value: BreathPattern; onChange: (p
     width.current = w;
     if (opened.current) return;
     opened.current = true;
-    const index = Math.max(0, PATTERN_ORDER.indexOf(value));
+    const index = Math.max(0, order.indexOf(value));
     setTimeout(() => centre(index, false), 0);
   };
 
@@ -322,9 +441,9 @@ function PatternPicker({ value, onChange }: { value: BreathPattern; onChange: (p
       contentContainerStyle={{ paddingHorizontal: PAGE_PADDING, gap: CARD_GAP }}
       accessibilityRole="radiogroup"
     >
-      {PATTERN_ORDER.map((p, index) => {
+      {order.map((p, index) => {
         const on = value === p;
-        const info = PATTERNS[p];
+        const info = p === STILL ? STILL_CARD : PATTERNS[p];
         return (
           <Pressable
             key={p}
@@ -418,7 +537,8 @@ const styles = StyleSheet.create({
   name: { color: colors.text, fontSize: 26, fontWeight: '300', paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: colors.border },
   section: { borderTopWidth: 1, borderTopColor: colors.line },
   swatches: { flexDirection: 'row', justifyContent: 'space-between' },
-  swatchHit: { width: 34, height: 44, alignItems: 'center', justifyContent: 'center' },
+  // flex: 10 swatches must fit a 375 px phone (319 px of row); each needs 30 px for its ring.
+  swatchHit: { flex: 1, maxWidth: 34, height: 44, alignItems: 'center', justifyContent: 'center' },
   swatchRing: { width: 30, height: 30, borderRadius: 15, borderWidth: 1, alignItems: 'center', justifyContent: 'center' },
   swatch: { width: 22, height: 22, borderRadius: 11 },
   swatchTaken: { opacity: 0.2 },
@@ -434,6 +554,12 @@ const styles = StyleSheet.create({
     paddingVertical: 4, paddingHorizontal: 2, borderBottomWidth: 1, borderBottomColor: colors.border,
   },
   stepUnit: { color: colors.muted, fontSize: 15 },
+  choiceValue: { color: colors.text, fontSize: 17, minWidth: 72, textAlign: 'center', fontVariant: ['tabular-nums'] },
+  modeSwitch: { flexDirection: 'row', borderWidth: 1, borderColor: colors.border, borderRadius: 999, padding: 3 },
+  modeOption: { flex: 1, minHeight: 38, borderRadius: 999, alignItems: 'center', justifyContent: 'center' },
+  modeOptionOn: { backgroundColor: colors.text },
+  modeText: { color: colors.muted, fontSize: 14 },
+  modeTextOn: { color: '#000000', fontWeight: '500' },
   bar: { flexDirection: 'row', height: 3, borderRadius: 2, overflow: 'hidden', backgroundColor: colors.border, marginTop: 10 },
   help: { color: colors.muted, fontSize: 12, marginTop: 8 },
   card: {

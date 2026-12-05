@@ -19,7 +19,7 @@ import { Battery, Check, Chevron, Plus } from '@/components/icons';
 import { GlowCube } from '@/components/GlowCube';
 import { slotOf, type CubeModes } from '@/lib/cubeModes';
 import { displayColor } from '@/lib/protocol';
-import { PATTERNS, displayName, type Routine } from '@/lib/routines';
+import { displayName, routineSubtitle, showsStillLight, type Routine } from '@/lib/routines';
 import type { SendOutcome } from '@/state/CubeContext';
 import { colors, type } from '@/theme';
 
@@ -290,11 +290,11 @@ function RoutineSlide({ width, routine, phase, done, cubeSlot, active, celebrate
     ? 'Sending to your cube…'
     : sent
       ? 'Active on your cube'
-      : [done ? 'Done today' : PATTERNS[routine.pattern].title, onCube].filter(Boolean).join(' · ');
+      : [done ? 'Done today' : routineSubtitle(routine), onCube].filter(Boolean).join(' · ');
 
   return (
     <View style={[styles.slide, { width }]}>
-      <GlowCube color={color} pattern={routine.pattern} flashKey={flashKey} flashes={flashes} ringKey={ringKey} />
+      <GlowCube color={color} pattern={routine.pattern} still={showsStillLight(routine)} flashKey={flashKey} flashes={flashes} ringKey={ringKey} />
       <View style={styles.under}>
         <Pressable
           onPress={onPress}

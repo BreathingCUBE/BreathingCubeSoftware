@@ -88,6 +88,8 @@ interface CubeContextValue {
   sessionsLoaded: boolean;
   pair: (found: FoundCube) => Promise<void>;
   forget: () => Promise<void>;
+  /** Pick the paired cube again in the browser's chooser and connect to it. */
+  reconnect: () => Promise<void>;
   createRoutine: () => Routine;
   updateRoutine: (id: string, patch: Partial<Routine>) => void;
   deleteRoutine: (id: string) => Promise<void>;
@@ -430,6 +432,29 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
     [anonUid],
   );
 
+  const reconnect = useCallback(async () => {
+    const p = pairedRef.current;
+    if (!p) return;
+    try {
+      const found = await cubeBle.requestDevice();
+      // Chooser closed, or the same browser ID (requestDevice reconnects that itself).
+      if (!found || found.id === p.deviceId) return;
+      // Chrome gave the cube a new ID (it can, e.g. after its site permissions
+      // reset). Connect to the pick and check it is the same cube by its own ID.
+      const cubeStatus = await cubeBle.pair(found.id);
+      if (cubeStatus.id !== p.cubeId) {
+        await cubeBle.use(p.deviceId);
+        throw new Error(`That is a different cube (${found.name}). Pick ${p.name}.`);
+      }
+      const next: PairedCube = { ...p, deviceId: found.id, name: found.name };
+      await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify(next));
+      setPaired(next);
+      setError(null);
+    } catch (e) {
+      fail('Could not reconnect')(e);
+    }
+  }, [fail]);
+
   const forget = useCallback(async () => {
     await AsyncStorage.removeItem(PAIRED_KEY);
     setPaired(null);
@@ -551,6 +576,9 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
       breatheSeconds: routine.breatheMinutes * 60,
       pattern: routine.pattern,
       continueAfter: routine.continueAfter,
+      stopwatch: routine.mode === 'stopwatch',
+      colorEverySeconds: routine.colorEveryMinutes * 60,
+      stillLight: routine.stillLight,
     });
     const sent = JSON.parse(command) as { task_name: string; task_time: number };
     tracker.current.setColor(routine.color);
@@ -612,11 +640,11 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
     () => ({
       ready, error, paired, link, status, lastSeenAt, routines, routinesLoaded, sessions, sessionsLoaded,
       cubeModes, cubeHasModes: typeof status?.mv === 'number',
-      pair, forget, createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube,
+      pair, forget, reconnect, createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube,
       reloadSessions, clearError,
     }),
     [ready, error, paired, link, status, lastSeenAt, routines, routinesLoaded, sessions, sessionsLoaded, cubeModes,
-      pair, forget, createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube,
+      pair, forget, reconnect, createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube,
       reloadSessions, clearError],
   );
 

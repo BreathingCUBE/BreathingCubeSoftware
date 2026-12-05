@@ -42,6 +42,9 @@ typedef struct {
     uint8_t breath_pattern;            // breath_pattern_t
     bool continue_after;               // At the goal: true = chime and keep glowing/counting,
                                        // false = chime and stop (the old behaviour).
+    bool stopwatch;                    // Count up with no goal until a double tap (timer when false).
+                                       // breathe_time 0 = still light, else breathe throughout.
+    uint32_t color_every;              // Stopwatch: seconds between colour changes; 0 = never.
 } device_settings_t;
 
 // ---- Mode slots: up to MODE_SLOTS routines stored on the cube ----
@@ -57,6 +60,8 @@ typedef struct {
     uint8_t rgbw[4];
     uint8_t breath_pattern;            // breath_pattern_t
     bool continue_after;
+    bool stopwatch;
+    uint32_t color_every;
 } mode_slot_t;
 
 typedef struct {

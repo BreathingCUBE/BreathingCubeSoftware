@@ -141,6 +141,11 @@ typedef struct {
     // ---- Session phase ----
     bool still_phase;             // true = breathing time is over: steady glow.
     bool overtime;                // true = past the goal with "continue": dimmed light.
+    uint8_t session_color[4];     // The colour lit now ({R, G, B, W}); changes in a colour-cycling stopwatch.
+    int8_t palette_index;         // session_color's place in CYCLE_PALETTE, -1 = not in it.
+    int64_t next_color_ms;        // Stopwatch: session time of the next colour change (0 = none).
+    bool two_min_marked;          // The session reached SESSION_LOG_MIN and gave its blink.
+    int64_t restore_lights_at_ms; // After the 2-minute blink: put the session light back (0 = nothing to do).
     bool led_manual;              // LP5814 is in manual mode (still light), not animating.
     bool led_off_pending;         // Session finished: power the LED chip down once the fade-out is over.
 
@@ -182,6 +187,8 @@ static void slot_to_settings(const mode_slot_t *slot, device_settings_t *s)
     memcpy(s->RGBW, slot->rgbw, sizeof(s->RGBW));
     s->breath_pattern = slot->breath_pattern < BREATH_PATTERN_COUNT ? slot->breath_pattern : BREATH_BOX;
     s->continue_after = slot->continue_after;
+    s->stopwatch = slot->stopwatch;
+    s->color_every = slot->color_every;
 }
 
 static void settings_to_slot(const device_settings_t *s, mode_slot_t *slot)
@@ -193,6 +200,8 @@ static void settings_to_slot(const device_settings_t *s, mode_slot_t *slot)
     memcpy(slot->rgbw, s->RGBW, sizeof(slot->rgbw));
     slot->breath_pattern = s->breath_pattern;
     slot->continue_after = s->continue_after;
+    slot->stopwatch = s->stopwatch;
+    slot->color_every = s->color_every;
 }
 
 // Make cube.settings the active slot's routine (and save it, so the legacy
@@ -620,8 +629,36 @@ static void session_rgbw(uint8_t out[4], uint32_t percent)
         percent = percent * OVERTIME_BRIGHTNESS_PERCENT / 100;
     }
     for (int i = 0; i < 4; i++) {
-        out[i] = (uint8_t)((cube.settings.RGBW[i] * percent + 50) / 100);
+        out[i] = (uint8_t)((cube.session_color[i] * percent + 50) / 100);
     }
+}
+
+// The phone app's colour palette, in its order ({R, G, B, W}; the app's
+// #RRGGBBAA with the white LED off). A colour-cycling stopwatch steps through
+// it. Must match PALETTE in src/mobile/src/lib/protocol.ts (a unit test
+// there checks).
+static const uint8_t CYCLE_PALETTE[][4] = {
+    {0xff, 0xff, 0xff, 0},   // White
+    {0xff, 0xaa, 0x00, 0},   // Amber
+    {0xd6, 0x52, 0x00, 0},   // Ember
+    {0xff, 0x69, 0xb4, 0},   // Pink
+    {0xff, 0x92, 0xf0, 0},   // Blush
+    {0xff, 0x00, 0xff, 0},   // Magenta
+    {0x6f, 0x00, 0xd6, 0},   // Violet
+    {0x00, 0x00, 0xff, 0},   // Blue
+    {0x60, 0xff, 0xff, 0},   // Cyan
+    {0x00, 0xff, 0x00, 0},   // Green
+};
+#define CYCLE_PALETTE_COUNT ((int8_t)(sizeof(CYCLE_PALETTE) / sizeof(CYCLE_PALETTE[0])))
+
+static int8_t palette_index_of(const uint8_t rgbw[4])
+{
+    for (int8_t i = 0; i < CYCLE_PALETTE_COUNT; i++) {
+        if (memcmp(CYCLE_PALETTE[i], rgbw, 4) == 0) {
+            return i;
+        }
+    }
+    return -1;
 }
 
 // The breathing animation in the session colour and pattern, repeated forever.
@@ -840,9 +877,15 @@ static void start_session(void)
     device_settings_copy_text(cube.session_task, sizeof(cube.session_task), cube.settings.task);
     const uint32_t goal = cube.settings.stopWatchPresetTime;
     const uint32_t breathe = cube.settings.breathe_time;
+    const bool stopwatch = cube.settings.stopwatch;
     cube.still_phase = breathe == 0;
     cube.overtime = false;
     cube.led_off_pending = false;
+    memcpy(cube.session_color, cube.settings.RGBW, sizeof(cube.session_color));
+    cube.palette_index = palette_index_of(cube.session_color);
+    cube.next_color_ms = stopwatch && cube.settings.color_every > 0 ? (int64_t)cube.settings.color_every * 1000 : 0;
+    cube.two_min_marked = false;
+    cube.restore_lights_at_ms = 0;
     const int64_t t = ticks_ms();
     if (LIGHTS_ENABLED) {
         led_feedback(cube.settings.RGBW);
@@ -859,19 +902,26 @@ static void start_session(void)
     } else {
         start_breath_cues();
     }
-    pomodoro_set_time(&cube.timer, goal);
+    // A stopwatch has no goal: the timer just counts until a double tap.
+    pomodoro_set_time(&cube.timer, stopwatch ? STOPWATCH_MAX_SECONDS : goal);
     // The reminder ends the breathing part (on_reminder). The timer also uses
     // it to wake from light sleep in time.
-    if (breathe > 0 && breathe < goal) {
+    if (!stopwatch && breathe > 0 && breathe < goal) {
         pomodoro_set_reminder(&cube.timer, breathe, false);
     } else {
         pomodoro_disable_reminder(&cube.timer);
     }
     pomodoro_start(&cube.timer);
-    ESP_LOGI(TAG, "Session: %s, breathe %lu s (%s), goal %lu s, then %s",
-             cube.settings.task, (unsigned long)(breathe >= goal ? goal : breathe),
-             current_breath_shape()->name, (unsigned long)goal,
-             cube.settings.continue_after ? "continue" : "stop");
+    if (stopwatch) {
+        ESP_LOGI(TAG, "Session: %s, stopwatch, %s, colour change %s%lu s", cube.settings.task,
+                 cube.still_phase ? "still light" : current_breath_shape()->name,
+                 cube.next_color_ms ? "every " : "off ", (unsigned long)cube.settings.color_every);
+    } else {
+        ESP_LOGI(TAG, "Session: %s, breathe %lu s (%s), goal %lu s, then %s",
+                 cube.settings.task, (unsigned long)(breathe >= goal ? goal : breathe),
+                 current_breath_shape()->name, (unsigned long)goal,
+                 cube.settings.continue_after ? "continue" : "stop");
+    }
     comm_state_changed();
 }
 
@@ -890,6 +940,7 @@ static void reset_session(void)
     cube.overtime = false;
     cube.led_off_pending = false;
     cube.breath_cue_scheduled = false;
+    cube.restore_lights_at_ms = 0;
     const int64_t t = ticks_ms();
     if (LIGHTS_ENABLED) {
         led_feedback((const uint8_t[4]){255, 0, 0, 0});
@@ -915,6 +966,55 @@ static void handle_double_tap(void)
         start_session();
     }
     open_ble_window_on_battery("double tap");
+}
+
+// ---------- During a session: the 2-minute mark and colour changes ----------
+
+// Once a session reaches SESSION_LOG_MIN_SECONDS it counts (it is logged when
+// it ends), so the cube gives one soft blink in the session colour. A timer
+// whose goal is that short skips it: the goal sound says it instead. A
+// colour-cycling stopwatch moves to the next palette colour every
+// color_every seconds. Checked every loop pass (at most IDLE_SLEEP_MS late).
+static void process_session_marks(void)
+{
+    const int64_t now = ticks_ms();
+    if (cube.restore_lights_at_ms != 0 && now >= cube.restore_lights_at_ms) {
+        cube.restore_lights_at_ms = 0;
+        if (!cube.tap_waiting_for_second) {
+            restore_session_lights();  // A first tap's blink restores the light itself.
+        }
+    }
+    if (cube.mode != MODE_START || cube.tap_waiting_for_second || cube.restore_lights_at_ms != 0) {
+        return;  // Never cover a tap's blink.
+    }
+    const int64_t elapsed = pomodoro_elapsed_ms(&cube.timer);
+
+    if (!cube.two_min_marked && elapsed >= (int64_t)SESSION_LOG_MIN_SECONDS * 1000) {
+        cube.two_min_marked = true;
+        const bool goal_says_it = !cube.settings.stopwatch &&
+                                  cube.settings.stopWatchPresetTime <= SESSION_LOG_MIN_SECONDS;
+        if (!goal_says_it && TWO_MINUTE_BLINK_ENABLED && LIGHTS_ENABLED && session_lights_on()) {
+            ESP_LOGI(TAG, "Session reached %d s: it counts now (blink)", SESSION_LOG_MIN_SECONDS);
+            event_log_add("2 min mark", 0);
+            uint8_t c[4];
+            session_rgbw(c, TWO_MINUTE_BLINK_PERCENT);
+            led_feedback(c);
+            cube.restore_lights_at_ms = now + TAP_FEEDBACK_MS;
+            return;
+        }
+    }
+
+    if (cube.next_color_ms != 0 && elapsed >= cube.next_color_ms) {
+        cube.next_color_ms += (int64_t)cube.settings.color_every * 1000;
+        cube.palette_index = (int8_t)((cube.palette_index + 1) % CYCLE_PALETTE_COUNT);
+        memcpy(cube.session_color, CYCLE_PALETTE[cube.palette_index], sizeof(cube.session_color));
+        ESP_LOGI(TAG, "Stopwatch: colour %d", cube.palette_index);
+        event_log_add("colour change", cube.palette_index);
+        if (LIGHTS_ENABLED) {
+            show_session_lights();  // A still light fades to the new colour; breathing restarts in it.
+        }
+        comm_state_changed();
+    }
 }
 
 // ---------- Timer callbacks ----------
@@ -1445,6 +1545,23 @@ static bool apply_payload(device_settings_t *s, const settings_payload_t *payloa
         ESP_LOGW(TAG, "- Ignored continue (must be true or false)");
     }
 
+    // --- stopwatch (count up, no goal) ---
+    if (payload->stopwatch_state == FIELD_VALID) {
+        s->stopwatch = payload->stopwatch;
+        strlcat(applied, applied[0] ? ", stopwatch" : "stopwatch", sizeof(applied));
+    } else if (payload->stopwatch_state != FIELD_ABSENT) {
+        ESP_LOGW(TAG, "- Ignored stopwatch (must be true or false)");
+    }
+
+    // --- color_every (seconds between stopwatch colour changes; 0 = off) ---
+    if (payload->color_every_state == FIELD_VALID && payload->color_every >= 0 &&
+        payload->color_every <= UINT32_MAX) {
+        s->color_every = (uint32_t)payload->color_every;
+        strlcat(applied, applied[0] ? ", color_every" : "color_every", sizeof(applied));
+    } else if (payload->color_every_state != FIELD_ABSENT) {
+        ESP_LOGW(TAG, "- Ignored color_every (must be a whole number >= 0)");
+    }
+
     if (applied[0] == '\0') {
         ESP_LOGW(TAG, "No valid settings in payload; nothing changed");
         return false;
@@ -1546,6 +1663,8 @@ static void apply_mode_command(const cube_command_t *cmd, char *result, size_t r
         s.breathe_time = BREATHE_WHOLE_SESSION;
         s.breath_pattern = BREATH_BOX;
         s.continue_after = false;
+        s.stopwatch = false;
+        s.color_every = 0;
     }
     ESP_LOGI(TAG, "Mode slot %u:", index + 1);
     if (!apply_payload(&s, &cmd->payload)) {
@@ -1777,6 +1896,9 @@ static void publish_status(bool notify)
     cJSON_AddNumberToObject(status, "breathe", breathe);
     cJSON_AddStringToObject(status, "pattern", current_breath_shape()->name);
     cJSON_AddBoolToObject(status, "continue", cube.settings.continue_after);
+    if (cube.settings.stopwatch) {
+        cJSON_AddBoolToObject(status, "stopwatch", true);
+    }
     if (cube.mode == MODE_START) {
         cJSON_AddStringToObject(status, "phase", cube.still_phase ? "still" : "breathe");
         cJSON_AddBoolToObject(status, "dimmed", cube.overtime);
@@ -1939,6 +2061,7 @@ static void loop_once(void)
     process_usb_sense();
     process_tap_events();
     process_breath_cues();
+    process_session_marks();
     process_remote_commands();
     process_ble();
     process_event_dump();
