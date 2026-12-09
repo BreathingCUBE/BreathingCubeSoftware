@@ -30,6 +30,7 @@ idf_component_register(
         "drivers/ble_manager.c"
         "drivers/event_log.c"
         "drivers/session_log.c"
+        "drivers/mode_select.c"
     INCLUDE_DIRS "." "drivers"
     REQUIRES ${requires}
 )

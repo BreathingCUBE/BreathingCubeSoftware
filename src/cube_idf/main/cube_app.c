@@ -43,6 +43,7 @@
 #include "event_log.h"
 #include "lp5814_led_driver.h"
 #include "lsm6dsl.h"
+#include "mode_select.h"
 #include "pomodoro_timer.h"
 #include "session_log.h"
 
@@ -79,6 +80,17 @@ static const char *TAG = "cube";
 #define REST_READ_INTERVAL_MS 3     // Accelerometer makes a new reading every 2.4 ms.
 #define REST_READ_TRIES       40    // Give up (cube is moving) after ~135 ms.
 
+// How long a first tap (or first drop) waits for the second.
+#define FIRST_TAP_WINDOW_MS   (DOUBLE_DROP_ENABLED ? DROP_WINDOW_MS : DOUBLE_TAP_WINDOW_MS)
+// Double drop: the last FIFO readings (~38 ms) give the way the cube landed.
+// Their average must be at least DROP_LANDED_MIN_G, or the cube is still
+// falling (the report was the hand letting go; the landing comes next).
+#define DROP_TAIL_SAMPLES     16
+#define DROP_LANDED_MIN_G     0.5f
+// Mode selection: a report this soon after a landing is its ringing, not a finger tap.
+#define LANDING_RINGING_MS    300
+#define IMU_RATE_HZ           416.0f
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -93,6 +105,12 @@ typedef struct {
     float p2p[3];    // Peak to peak per axis, g.
     float energy[3]; // Sum of squares around the axis's mean, g^2.
     float mean_z;    // About +/-1 g when the readings are in X, Y, Z order.
+    // Double drop: the stretch lighter than DROP_LIGHT_MG that gained the most
+    // downward speed (the way down), and when it ended (the landing).
+    float speed_cm_s;
+    float light_ms;
+    int64_t landing_ms;
+    gravity_t tail;  // Average of the last DROP_TAIL_SAMPLES readings, g.
     size_t count;
 } shake_t;
 
@@ -133,6 +151,14 @@ typedef struct {
     bool tap_waiting_for_second;
     int64_t first_tap_ms;
     gravity_t first_tap_gravity;  // Orientation at the first tap (tap lock).
+    int64_t last_landing_ms;      // Double drop: when the last counted drop landed.
+
+    // ---- Mode selection (one tap on the table, then finger taps) ----
+    mode_select_t msel;
+    bool msel_report;             // A tap report came this pass (any kind).
+    bool msel_finger_tap;         // ... and it may be a finger tap.
+    bool glow_on;                 // The selection glow is lit.
+    int64_t glow_off_at_ms;       // Power the LED chip down then (0 = not waiting).
 
     // ---- USB power ----
     bool usb_irq_pending;
@@ -508,10 +534,12 @@ static void setup(void)
         // The IMU keeps its latest readings, to tell top taps from side taps.
         ESP_ERROR_CHECK_WITHOUT_ABORT(lsm6dsl_fifo_start(&cube.lsm6dsl, TAP_SHAKE_SAMPLES));
 
+        mode_select_init(&cube.msel);
+
         // Log which way gravity points, to check IMU_UP_AXIS_SIGN.
         gravity_t g;
         if (read_gravity_at_rest(&g)) {
-            ESP_LOGI(TAG, "Gravity x=%.2f y=%.2f z=%.2f g, tilt from upright %.0f deg",
+            ESP_LOGI(TAG, "Gravity x=%.2f y=%.2f z=%.2f g, tilt from upright %.1f deg",
                      g.x, g.y, g.z, tilt_from_upright_deg(&g));
         } else {
             ESP_LOGI(TAG, "Gravity: cube not at rest at boot");
@@ -790,6 +818,120 @@ static void finish_mode_switch(void)
 }
 
 // ============================================================
+// Mode selection (one tap on the table, then finger taps; drivers/mode_select.c)
+// ============================================================
+
+#define MODE_GLOW_FADE_CODE  2      // LP5814 timing code: the glow changes over 100 ms (lift-and-place tuned).
+#define MODE_GLOW_OFF_MS     2500   // After fading the glow out, power the LED chip down.
+
+// A soft steady glow in the active mode's colour while selecting.
+static void show_mode_glow(void)
+{
+    cube.glow_on = true;
+    cube.glow_off_at_ms = 0;
+    if (!LIGHTS_ENABLED) {
+        return;
+    }
+    uint8_t c[4];
+    for (int i = 0; i < 4; i++) {
+        c[i] = (uint8_t)((cube.settings.RGBW[i] * MODE_SELECT_PERCENT + 50) / 100);
+    }
+    esp_err_t err = ESP_OK;
+    if (!cube.led_manual) {
+        err = lp5814_init_manual(&cube.lp, LP5814_PEAK_CURRENT_MAX, 0, BREATHING_EXPONENTIAL, MODE_GLOW_FADE_CODE);
+        cube.led_manual = err == ESP_OK;
+    }
+    if (err == ESP_OK) {
+        err = lp5814_set_rgbw(&cube.lp, c);
+    }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(err);
+}
+
+// The glow fades out; the LED chip powers down a little later.
+static void fade_mode_glow(void)
+{
+    if (!cube.glow_on) {
+        return;
+    }
+    cube.glow_on = false;
+    if (!LIGHTS_ENABLED || session_lights_on()) {
+        return;
+    }
+    if (cube.led_manual) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_set_rgbw(&cube.lp, (const uint8_t[4]){0, 0, 0, 0}));
+        cube.glow_off_at_ms = ticks_ms() + MODE_GLOW_OFF_MS;
+    } else {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_shutdown(&cube.lp));
+    }
+}
+
+// Power the LED chip down once a glow has faded out.
+static void process_glow_off(void)
+{
+    if (cube.glow_off_at_ms == 0 || ticks_ms() < cube.glow_off_at_ms) {
+        return;
+    }
+    cube.glow_off_at_ms = 0;
+    if (LIGHTS_ENABLED && !cube.glow_on && cube.mode != MODE_START) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_shutdown(&cube.lp));
+        cube.led_manual = false;
+    }
+}
+
+static void set_tap_threshold(uint8_t threshold)
+{
+    if (cube.lsm6dsl_ok) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(lsm6dsl_set_tap_threshold(&cube.lsm6dsl, threshold));
+    }
+}
+
+// A finger tap while selecting: the next stored mode, shown in its colour.
+static void show_next_mode(void)
+{
+    const uint8_t from = cube.modes.active;
+    const uint8_t to = next_used_slot(from);
+    if (to != from && cube.modes.slots[to].used) {
+        cube.modes.active = to;
+        slot_to_settings(&cube.modes.slots[to], &cube.settings);
+        ESP_LOGI(TAG, "Mode %u -> %u (%s)", from + 1, to + 1, cube.settings.task);
+        event_log_add("mode switch to", to);
+    }
+    show_mode_glow();
+    comm_state_changed();
+}
+
+// The first finger tap after a first drop: selection opens on the next mode.
+static void open_mode_selection(void)
+{
+    ESP_LOGI(TAG, "Mode selection opens");
+    event_log_add("mode select", cube.modes.active);
+    cube.led_manual = false;   // Start the glow fresh (the first drop's blink used animation mode).
+    show_next_mode();
+}
+
+// Selection is over: the mode shown last stays active (saved to flash once
+// here, not on every tap). fade: the glow fades out (nothing starts).
+static void close_mode_selection(bool fade)
+{
+    if (mode_select_active(&cube.msel)) {
+        mode_select_end(&cube.msel);
+    }
+    set_tap_threshold(TAP_THRESHOLD);   // Also when only armed by a first drop.
+    if (!cube.glow_on) {
+        return;   // Only armed: selection never opened.
+    }
+    mode_slots_save(&cube.modes);
+    device_settings_save(&cube.settings);
+    ESP_LOGI(TAG, "Mode %u selected: %s", cube.modes.active + 1, cube.settings.task);
+    if (fade) {
+        fade_mode_glow();
+    } else {
+        cube.glow_on = false;   // A session's light takes over.
+    }
+    comm_state_changed();
+}
+
+// ============================================================
 // Sounds
 // ============================================================
 
@@ -871,6 +1013,7 @@ static void wait_for_feedback(int64_t started_ms)
 static void start_session(void)
 {
     finish_mode_switch();
+    close_mode_selection(false);
     cube.mode = MODE_START;
     cube.session_start_epoch = clock_now();
     cube.session_start_uptime_s = uptime_s();
@@ -958,14 +1101,15 @@ static void reset_session(void)
 // Toggle between starting a session and resetting it.
 static void handle_double_tap(void)
 {
+    const char *what = DOUBLE_DROP_ENABLED ? "double drop" : "double tap";
     if (cube.mode == MODE_START) {
-        ESP_LOGI(TAG, "Double tap detected; resetting session");
+        ESP_LOGI(TAG, "%s detected; resetting session", what);
         reset_session();
     } else {
-        ESP_LOGI(TAG, "Double tap detected; starting session");
+        ESP_LOGI(TAG, "%s detected; starting session", what);
         start_session();
     }
-    open_ble_window_on_battery("double tap");
+    open_ble_window_on_battery(what);
 }
 
 // ---------- During a session: the 2-minute mark and colour changes ----------
@@ -1241,6 +1385,7 @@ static bool read_shake(shake_t *out)
 {
     static int16_t xyz[TAP_SHAKE_SAMPLES][3];
     size_t count = 0;
+    const int64_t read_ms = ticks_ms();   // The FIFO stops taking readings as the read starts.
     const esp_err_t err = lsm6dsl_fifo_read(&cube.lsm6dsl, xyz, TAP_SHAKE_SAMPLES, &count);
     out->count = count;
     if (err != ESP_OK || count < 8) {
@@ -1274,6 +1419,42 @@ static bool read_shake(shake_t *out)
         }
     }
     out->mean_z = z_sum * ACCEL_G_PER_LSB / count;
+
+    // Double drop: the way down. While the cube reads lighter than 1 g it
+    // speeds up downwards by (1 g - reading) each moment; summed over a
+    // stretch lighter than DROP_LIGHT_MG, that is the speed it landed at.
+    const float light_g = DROP_LIGHT_MG / 1000.0f;
+    float speed = 0, best_speed = 0;
+    int run = 0, best_run = 0;
+    size_t landing_index = count;
+    for (size_t i = 0; i < count; i++) {
+        const gravity_t a = {xyz[i][0] * ACCEL_G_PER_LSB, xyz[i][1] * ACCEL_G_PER_LSB, xyz[i][2] * ACCEL_G_PER_LSB};
+        const float g = gravity_length(&a);
+        if (g < light_g) {
+            speed += (1.0f - g) * 9.81f / IMU_RATE_HZ;   // m/s
+            run++;
+        } else {
+            speed = 0;
+            run = 0;
+        }
+        if (speed > best_speed) {
+            best_speed = speed;
+            best_run = run;
+            landing_index = i + 1;   // The first reading after the way down.
+        }
+    }
+    out->speed_cm_s = best_speed * 100.0f;
+    out->light_ms = best_run * 1000.0f / IMU_RATE_HZ;
+    // The newest reading is from about when the FIFO was read.
+    const size_t after_landing = landing_index < count ? count - 1 - landing_index : 0;
+    out->landing_ms = read_ms - (int64_t)(after_landing * 1000.0f / IMU_RATE_HZ);
+    const size_t tail = count < DROP_TAIL_SAMPLES ? count : DROP_TAIL_SAMPLES;
+    out->tail = (gravity_t){0};
+    for (size_t i = count - tail; i < count; i++) {
+        out->tail.x += xyz[i][0] * ACCEL_G_PER_LSB / tail;
+        out->tail.y += xyz[i][1] * ACCEL_G_PER_LSB / tail;
+        out->tail.z += xyz[i][2] * ACCEL_G_PER_LSB / tail;
+    }
     if (TAP_SHAKE_DUMP) {
         printf("SHAKE %u:", (unsigned)count);
         for (size_t i = 0; i < count; i++) {
@@ -1285,23 +1466,221 @@ static bool read_shake(shake_t *out)
     return true;
 }
 
-static bool tap_was_on_side(void)
+// Let the tap's shake end, so all of it is in the FIFO, then read it.
+// False if it could not be read.
+static bool read_tap_shake(shake_t *shake)
 {
-    sleep_ms(TAP_SHAKE_SETTLE_MS);   // Let the shake end, so all of it is in the FIFO.
-    shake_t shake;
-    if (!read_shake(&shake)) {
-        event_log_add("shake unreadable", (int32_t)shake.count);
-        return false;   // Counted as a top tap.
+    sleep_ms(TAP_SHAKE_SETTLE_MS);
+    if (!read_shake(shake)) {
+        event_log_add("shake unreadable", (int32_t)shake->count);
+        return false;
     }
-    const float ex = shake.energy[0], ey = shake.energy[1], ez = shake.energy[2];
+    return true;
+}
+
+static bool shake_was_on_side(const shake_t *shake)
+{
+    const float ex = shake->energy[0], ey = shake->energy[1], ez = shake->energy[2];
     const float sideways = ex > ey ? ex : ey;
     const bool side = sideways > SIDE_TAP_RATIO * ez;
     ESP_LOGI(TAG, "Tap shake: energy x %.2f y %.2f z %.2f (side/top %.2f), peak to peak x %.2f y %.2f z %.2f g, "
              "%u readings, mean z %.2f g -> %s",
-             ex, ey, ez, ez > 0 ? sideways / ez : 99.0f, shake.p2p[0], shake.p2p[1], shake.p2p[2],
-             (unsigned)shake.count, shake.mean_z, side ? "SIDE" : "TOP");
+             ex, ey, ez, ez > 0 ? sideways / ez : 99.0f, shake->p2p[0], shake->p2p[1], shake->p2p[2],
+             (unsigned)shake->count, shake->mean_z, side ? "SIDE" : "TOP");
     event_log_add(side ? "shake side, x100" : "shake top, x100", (int32_t)(ez > 0 ? 100 * sideways / ez : 9999));
     return side;
+}
+
+static bool tap_was_on_side(void)
+{
+    shake_t shake;
+    return read_tap_shake(&shake) && shake_was_on_side(&shake);   // Unreadable: a top tap.
+}
+
+// Side tap: switches modes between sessions, right after a first tap (or
+// first drop) or while already switching. Any other side tap does nothing,
+// so it can't be half of a double tap (start/reset) or pair with another.
+static void handle_side_tap(int64_t now)
+{
+    const bool switching = cube.mode_switch_until_ms != 0 && now < cube.mode_switch_until_ms;
+    const bool after_first = cube.tap_waiting_for_second && now - cube.first_tap_ms <= FIRST_TAP_WINDOW_MS;
+    if (cube.mode != MODE_START && (switching || after_first)) {
+        cube.tap_waiting_for_second = false;
+        switch_to_next_mode(now);
+    } else {
+        ESP_LOGI(TAG, "Side tap ignored: it only switches modes right after a first tap");
+        event_log_add("side tap ignored", cube.mode);
+    }
+}
+
+// ---------- Double drop ----------
+
+// One tap report, double-drop style. A drop is a landing right after the
+// cube came down (DROP_MIN_SPEED_CM_S), on its bottom face. The first drop
+// blinks like a first tap; a second within DROP_WINDOW_MS starts or stops a
+// session. No rest check: the drop itself shows the cube was put down, so
+// the blink comes as soon as the FIFO is read (~80 ms after the landing).
+// Not a drop: between sessions, after a first drop or while selecting, it
+// may be a finger tap that changes the mode (mode_select.c decides); anything
+// else (a bump, lifting the cube for the second drop) does nothing, and a
+// first drop keeps waiting. Without MODE_SELECT_ENABLED, side taps switch
+// modes instead.
+static void process_drop_report(int64_t now)
+{
+    cube.msel_report = true;   // Mode selection times every report (shaking = a stream of them).
+    shake_t shake;
+    if (!read_tap_shake(&shake)) {
+        return;
+    }
+    const float landed_g = gravity_length(&shake.tail);
+    const float tilt = tilt_from_upright_deg(&shake.tail);
+    ESP_LOGI(TAG, "Tap report: came down at %.1f cm/s over %.0f ms, landed %lld ms ago, then %.2f g tilted %.0f deg",
+             shake.speed_cm_s, shake.light_ms, (long long)(ticks_ms() - shake.landing_ms), landed_g, tilt);
+    event_log_add("report speed mm/s", (int32_t)(shake.speed_cm_s * 10));
+
+    if (shake.speed_cm_s >= DROP_MIN_SPEED_CM_S && shake.light_ms >= DROP_MIN_LIGHT_MS) {
+        if (landed_g < DROP_LANDED_MIN_G) {
+            ESP_LOGI(TAG, "Still falling: waiting for the landing");
+            return;
+        }
+        if (shake.landing_ms - cube.last_landing_ms < DROP_SAME_LANDING_MS) {
+            // The last drop's ringing: its readings still hold the same way down.
+            ESP_LOGI(TAG, "Same landing as the last drop");
+            event_log_add("same landing", (int32_t)(shake.landing_ms - cube.last_landing_ms));
+            return;
+        }
+        cube.last_landing_ms = shake.landing_ms;
+        if (tilt > DROP_UPRIGHT_MAX_TILT_DEG) {
+            ESP_LOGI(TAG, "Drop ignored: did not land upright");
+            event_log_add("drop tilted deg", (int32_t)tilt);
+            return;
+        }
+        // A drop ends mode switching.
+        finish_mode_switch();
+        if (mode_select_selecting(&cube.msel)) {
+            // Tapping the cube on the table selects the mode shown. The tap
+            // is also the first of a double drop, to start it straight away.
+            ESP_LOGI(TAG, "Cube tap in mode selection: this mode is selected");
+            close_mode_selection(false);   // The first drop's blink replaces the glow.
+            cube.tap_waiting_for_second = false;
+        }
+        if (cube.tap_waiting_for_second && now - cube.first_tap_ms <= DROP_WINDOW_MS) {
+            cube.tap_waiting_for_second = false;
+            ESP_LOGI(TAG, "Second drop, %lld ms after the first", (long long)(now - cube.first_tap_ms));
+            event_log_add("double drop, gap ms", (int32_t)(now - cube.first_tap_ms));
+            if (mode_select_active(&cube.msel)) {
+                close_mode_selection(false);   // Armed by the first drop; a double drop instead.
+            }
+            handle_double_tap();
+            return;
+        }
+        ESP_LOGI(TAG, "First drop");
+        event_log_add("first drop", 0);
+        cube.tap_waiting_for_second = true;
+        cube.first_tap_ms = now;
+        if (MODE_SELECT_ENABLED && cube.mode != MODE_START) {
+            // Between sessions, a finger tap on the cube next changes the mode.
+            mode_select_arm(&cube.msel, now);
+            set_tap_threshold(TAP_THRESHOLD_SELECTING);
+        }
+        // The same blink as a first tap (and no sound; see process_tap_events),
+        // in the active mode's colour between sessions.
+        tap_blink(cube.mode == MODE_START ? (const uint8_t[4]){255, 0, 0, 0} : cube.settings.RGBW);
+        return;
+    }
+
+    if (MODE_SELECT_ENABLED) {
+        // Not a drop. After a first drop or while selecting, it may be a
+        // finger tap (mode_select.c decides), unless it is a landing still ringing.
+        if (mode_select_active(&cube.msel) && now - cube.last_landing_ms >= LANDING_RINGING_MS) {
+            ESP_LOGI(TAG, "Not a drop: a finger tap?");
+            cube.msel_finger_tap = true;
+        } else {
+            ESP_LOGI(TAG, "Not a drop: ignored");
+        }
+        return;
+    }
+    // Without mode selection, side taps switch modes as before.
+    if (!shake_was_on_side(&shake)) {
+        ESP_LOGI(TAG, "Not a drop: ignored");
+        return;
+    }
+    gravity_t gravity;
+    if (TAP_LOCK_ENABLED && !tap_allowed_by_orientation(&gravity)) {
+        return;   // Moving or not upright; a waiting first drop keeps waiting.
+    }
+    handle_side_tap(now);
+}
+
+// One accelerometer reading per loop pass into mode selection, while it is
+// armed (after a first drop) or selecting.
+static void process_mode_select(void)
+{
+    const bool report = cube.msel_report, finger_tap = cube.msel_finger_tap;
+    cube.msel_report = false;
+    cube.msel_finger_tap = false;
+    if (!mode_select_active(&cube.msel) || !cube.lsm6dsl_ok) {
+        return;
+    }
+    const int64_t now = ticks_ms();
+    int16_t x, y, z;
+    if (lsm6dsl_read_accel_raw(&cube.lsm6dsl, &x, &y, &z) != ESP_OK) {
+        return;
+    }
+    const float a[3] = {x * ACCEL_G_PER_LSB * 1000.0f, y * ACCEL_G_PER_LSB * 1000.0f, z * ACCEL_G_PER_LSB * 1000.0f};
+    const mode_select_state_t state = cube.msel.state;
+    const int64_t state_since_ms = cube.msel.since_ms;
+    const mode_select_event_t event = mode_select_update(&cube.msel, now, a, report, finger_tap);
+
+    // The trace must not slow selection down: with no program reading the
+    // USB port, each line can wait up to 50 ms (lift-and-place: the cube
+    // became unresponsive), so a slow line pauses the trace a while.
+    static int64_t trace_paused_until_ms = 0;
+    if (MODE_SELECT_TRACE && cube.usb_power_present && now >= trace_paused_until_ms) {
+        const int64_t started_us = esp_timer_get_time();
+        printf("M,%lld,%d,%.0f,%.1f,%d,%d,%.0f,%.0f,%.0f\n", (long long)now, (int)state, cube.msel.shake_mg,
+               cube.msel.tilt_deg, report ? 1 : 0, finger_tap ? 1 : 0, a[0], a[1], a[2]);
+        if (esp_timer_get_time() - started_us > 10000) {
+            trace_paused_until_ms = now + 2000;   // Nobody is reading: try again in 2 s.
+        }
+    }
+
+    switch (event) {
+    case MODE_SELECT_NONE:
+        return;
+    case MODE_SELECT_TAP_IGNORED:
+        ESP_LOGI(TAG, "Finger tap ignored: %.1f deg from upright (max %.0f), shake %.0f mg before it",
+                 cube.msel.tap_tilt_deg, (double)MODE_TAP_UPRIGHT_MAX_DEG, cube.msel.tap_shake_mg);
+        event_log_add("finger tap ignored, tilt x10", (int32_t)(cube.msel.tap_tilt_deg * 10));
+        return;
+    case MODE_SELECT_OPENED:
+    case MODE_SELECT_NEXT:
+        ESP_LOGI(TAG, "Mode selection: %s after %lld ms (%.1f deg from upright, shake %.0f mg before it)",
+                 mode_select_event_name(event), (long long)(now - state_since_ms), cube.msel.tap_tilt_deg,
+                 cube.msel.tap_shake_mg);
+        break;
+    default:
+        ESP_LOGI(TAG, "Mode selection: %s after %lld ms", mode_select_event_name(event),
+                 (long long)(now - state_since_ms));
+        break;
+    }
+    event_log_add("mode select event", event);
+    switch (event) {
+    case MODE_SELECT_OPENED:
+        open_mode_selection();
+        break;
+    case MODE_SELECT_NEXT:
+        show_next_mode();
+        break;
+    case MODE_SELECT_ENDED:
+        close_mode_selection(true);   // No tap for a while: the mode shown is selected.
+        break;
+    case MODE_SELECT_DISARMED:
+        set_tap_threshold(TAP_THRESHOLD);
+        break;
+    default:
+        break;
+    }
 }
 
 // Recognize a software double tap from two IMU single-tap events.
@@ -1332,6 +1711,10 @@ static void process_tap_events(void)
             cube.test_num++;
             ESP_LOGI(TAG, "Single tap event: %d", cube.test_num);
             event_log_add("tap (TAP_SRC)", tap_source);
+            if (DOUBLE_DROP_ENABLED) {
+                process_drop_report(now);
+                return;
+            }
             // Before the tap lock's gravity reads, while the shake is still
             // in the FIFO.
             const bool side = tap_was_on_side();
@@ -1354,16 +1737,7 @@ static void process_tap_events(void)
             // be half of a double tap (start/reset) or pair with another
             // side tap.
             if (side) {
-                const bool switching = cube.mode_switch_until_ms != 0 && now < cube.mode_switch_until_ms;
-                const bool after_top_tap = cube.tap_waiting_for_second &&
-                                           now - cube.first_tap_ms <= DOUBLE_TAP_WINDOW_MS;
-                if (cube.mode != MODE_START && (switching || after_top_tap)) {
-                    cube.tap_waiting_for_second = false;
-                    switch_to_next_mode(now);
-                } else {
-                    ESP_LOGI(TAG, "Side tap ignored: it only switches modes right after a top tap");
-                    event_log_add("side tap ignored", cube.mode);
-                }
+                handle_side_tap(now);
                 return;
             }
             // A top tap ends switching, and also counts as the first tap of
@@ -1407,10 +1781,14 @@ static void process_tap_events(void)
 
     // Expired first taps are discarded. In START mode the blink replaced the
     // session light, so put it back.
-    if (cube.tap_waiting_for_second && now - cube.first_tap_ms >= DOUBLE_TAP_WINDOW_MS) {
+    if (cube.tap_waiting_for_second && now - cube.first_tap_ms >= FIRST_TAP_WINDOW_MS) {
         cube.tap_waiting_for_second = false;
         event_log_add("tap window expired", (int32_t)(now - cube.first_tap_ms));
-        restore_session_lights();
+        if (mode_select_selecting(&cube.msel)) {
+            show_mode_glow();   // Selection is open: keep its glow.
+        } else {
+            restore_session_lights();
+        }
     }
     // No side tap for a while: the mode shown last stays selected.
     if (cube.mode_switch_until_ms != 0 && now >= cube.mode_switch_until_ms) {
@@ -1706,7 +2084,8 @@ static bool submit_command(const cube_command_t *cmd)
 // True when no tap or USB change is waiting to be handled.
 static bool physical_input_idle(void)
 {
-    return !(cube.lsm6dsl_irq_pending || cube.tap_waiting_for_second || cube.usb_irq_pending);
+    return !(cube.lsm6dsl_irq_pending || cube.tap_waiting_for_second || cube.usb_irq_pending ||
+             mode_select_active(&cube.msel));
 }
 
 static bool remote_commands_ready(void)
@@ -1979,16 +2358,17 @@ static int64_t light_sleep_budget(void)
     if (remote_commands_ready()) {
         return BUDGET_RUN_NOW;
     }
-    if (!low_power_allowed()) {
+    // Mode selection needs a reading every pass.
+    if (!low_power_allowed() || mode_select_active(&cube.msel)) {
         return BUDGET_NO_SLEEP;
     }
 
     const int64_t now = ticks_ms();
     int64_t sleep_time = IDLE_SLEEP_MS;
 
-    // Do not sleep past the software double-tap deadline.
+    // Do not sleep past the software double-tap (or double-drop) deadline.
     if (cube.tap_waiting_for_second) {
-        const int64_t remaining = DOUBLE_TAP_WINDOW_MS - (now - cube.first_tap_ms);
+        const int64_t remaining = FIRST_TAP_WINDOW_MS - (now - cube.first_tap_ms);
         if (remaining <= 0) {
             return BUDGET_RUN_NOW;
         }
@@ -2060,6 +2440,8 @@ static void loop_once(void)
     pomodoro_process(&cube.timer);
     process_usb_sense();
     process_tap_events();
+    process_mode_select();
+    process_glow_off();
     process_breath_cues();
     process_session_marks();
     process_remote_commands();

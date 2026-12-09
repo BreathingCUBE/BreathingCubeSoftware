@@ -82,6 +82,61 @@ typedef enum {
 // +1 = Z reads +1 g, -1 = Z reads -1 g (IMU mounted the other way up).
 #define IMU_UP_AXIS_SIGN            1
 
+// ---- Double drop (start/stop) ----
+// true: a session starts or stops with a double drop instead of a double tap.
+// Lift the cube a little (a few mm is enough) and let it come down onto the
+// table, twice; a light knock of the cube on the table works too. Each
+// landing counts as one tap: the first blinks, as a first tap does, and a
+// second landing within DROP_WINDOW_MS starts or stops the session. Finger
+// taps on the top no longer start or stop (between sessions they change the
+// mode; see mode selection below). false: the double tap, unchanged.
+#define DOUBLE_DROP_ENABLED         true
+#define DROP_WINDOW_MS              1000  // The second drop must land within this of the first.
+// A landing is a drop if the cube was coming down just before it: the IMU read
+// lighter than DROP_LIGHT_MG in total (a cube moving down speeds up only while
+// it reads under 1 g) for at least DROP_MIN_LIGHT_MS in a row, and gained at
+// least DROP_MIN_SPEED_CM_S of downward speed that way.
+// Measured (2026-12-09, 75 tap reports): light drops 5-37 cm/s over 31-108 ms,
+// firm drops 28-47; finger taps 0-4 cm/s over 2-14 ms. Older recordings:
+// bumps and touches 0-5 cm/s over 0-14 ms; gentle put-downs 6-10 cm/s, so a
+// put-down may blink as a first drop (it takes two to start or stop).
+// (The first version wanted ~0 g, a real fall: only firm drops got there.)
+#define DROP_LIGHT_MG               900
+#define DROP_MIN_LIGHT_MS           25
+#define DROP_MIN_SPEED_CM_S         5
+// A landing rings, and a tap report during that ringing still sees the same
+// way down in the IMU's readings. A new drop must land at least this long
+// after the last one. Quickest pair measured: 151 ms.
+#define DROP_SAME_LANDING_MS        100
+// The cube must land upright: within this of level. Looser than
+// TAP_UPRIGHT_MAX_TILT_DEG, because it is read while the cube still rings
+// (one recorded drop read 33 deg); a cube on its side reads ~90.
+#define DROP_UPRIGHT_MAX_TILT_DEG   45
+
+// ---- Mode selection: one tap on the table, then finger taps (drivers/mode_select.c) ----
+// Between sessions, tap the cube down on the table once (it blinks in the
+// active mode's colour) and leave it there. A finger tap on it within
+// MODE_SELECT_IDLE_MS, while it stands upright within MODE_TAP_UPRIGHT_MAX_DEG,
+// moves to the next mode and glows in its colour; each further finger tap
+// moves on again. MODE_SELECT_IDLE_MS without a tap, or tapping the cube on
+// the table, selects the mode shown (nothing starts). A double drop starts or
+// stops a session as always. false: side taps switch modes instead.
+// (Tried first, 2026-12-09: a double drop then a lift, which the knock's
+// jolt spoiled; one tap and a lift, which picking the cube up or putting it
+// down set off by accident; a double drop then a finger tap in the hand.)
+#define MODE_SELECT_ENABLED         true
+#define MODE_SELECT_IDLE_MS         3000
+// Finger taps only count on a cube standing upright on the table: tilt from
+// upright just before the tap. Resting on the table it reads 0.5-0.7 deg.
+#define MODE_TAP_UPRIGHT_MAX_DEG    3.0f
+#define MODE_SELECT_PERCENT         60    // Glow while selecting, percent of the mode's colour.
+// After a first drop and while selecting, the tap threshold is lower so light
+// finger taps count (steps of 62.5 mg).
+#define TAP_THRESHOLD_SELECTING     4     // About 0.25 g.
+// 1: after a first drop and while selecting, on USB, print each reading as
+// "M,<ms>,<state>,<shake mg>,<tilt from upright deg>,<report>,<finger tap?>,<x>,<y>,<z mg>".
+#define MODE_SELECT_TRACE           0
+
 // ---- Low power ----
 // Light sleep only runs on battery. While USB power is present the chip stays
 // awake, because light sleep shuts off the USB serial port.

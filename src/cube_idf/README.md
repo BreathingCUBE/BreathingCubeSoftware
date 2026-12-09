@@ -19,24 +19,50 @@ Flashing replaces MicroPython, including its `settings.json`. The cube starts
 with the defaults in `main/drivers/device_settings.c` until the app sends new
 settings over BLE.
 
+## Gestures
+
+A tap here means tapping the cube on the table: lift it a few millimetres and
+let it land (`DOUBLE_DROP_ENABLED`). Finger taps on the cube are something else.
+
+- **Start / stop:** tap the cube on the table twice within 1 s. The first tap
+  blinks.
+- **Change mode (between sessions):** tap it on the table once and leave it
+  standing. Within 3 s, tap it with a finger: it moves to the next mode and
+  glows in that colour; each further finger tap moves on again. 3 s without a
+  tap, or a tap on the table, selects the mode shown (nothing starts); two
+  taps on the table start it. Finger taps only count while the cube stands
+  within 3° of upright (`MODE_TAP_UPRIGHT_MAX_DEG`; it reads 0.5–0.7° resting
+  on a table), so holding or carrying it changes nothing.
+- A landing counts as a tap on the table if the cube came down at 5 cm/s or
+  more just before it (light drops measured 5–37 cm/s, finger taps 0–4).
+
+The thresholds and their measurements are in `main/cube_config.h` (`DROP_*`,
+`MODE_*`). `DOUBLE_DROP_ENABLED false` brings back the finger double tap;
+`MODE_SELECT_ENABLED false` brings back mode switching with side taps.
+
 ## What it does
 
 | Action                         | LEDs                                    | Sound              |
 |--------------------------------|-----------------------------------------|--------------------|
 | Boot                           | off                                     | three wooden clacks |
-| First tap                      | half-bright blink (session colour, or dim red while running) | none (it would hide the second tap) |
+| First tap on the table         | half-bright blink (active mode's colour, or dim red while running) | none (it would hide the second tap) |
 | Double tap from RESET / `start`| blink in the session colour, then the routine's breathing pattern | rising chirp |
 | Breathing time over            | steady glow fades in over 2 s (`STILL_LIGHT_PERCENT` of the colour, LP5814 manual mode) | two soft wooden clacks |
 | Double tap from START / `stop` | red blink, then off                     | falling chirp      |
 | Goal time reached, "continue" off | light fades out and the session ends by itself (ready for the next double tap) | rising C-E-G-C phrase (a tap silences it) |
 | Goal time reached, "continue" on  | steady dim glow (`OVERTIME_BRIGHTNESS_PERCENT`, 30 %), even if it was still breathing; keeps counting like a stopwatch until a double tap | rising C-E-G-C phrase |
+| Finger tap while changing mode | steady glow (`MODE_SELECT_PERCENT`, 60 %) in the next mode's colour | none |
+| Mode selected                  | the glow fades out                      | none               |
 
-**Tap lock (carrying the cube):** a double tap only counts if the cube sits
+**Tap lock (carrying the cube):** with the finger double tap
+(`DOUBLE_DROP_ENABLED false`), a double tap only counts if the cube sits
 upright (within 25° of level) at both taps and does not tilt more than 10°
 between them. Hold it any way but upright, or lay it on its side, and taps
 do nothing. A tap while locked also cancels a waiting first tap. The angles
 and an on/off switch (`TAP_LOCK_ENABLED`) are in `main/cube_config.h`; the
 boot log prints the measured gravity so `IMU_UP_AXIS_SIGN` can be checked.
+A tap on the table needs no lock: the cube must land upright (within 45°,
+`DROP_UPRIGHT_MAX_TILT_DEG`).
 
 **Routines (set from the phone app, saved in NVS):** a session breathes for
 `breathe_time`, then shows a steady glow until the goal (`task_time`), where
