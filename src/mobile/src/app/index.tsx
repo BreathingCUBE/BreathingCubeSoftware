@@ -5,10 +5,11 @@
  *   Home    (swipe left/right between routines)
  *   Edit    (swipe up from home)
  *
- * Before a cube is paired it shows a single "Pair your cube" page instead.
+ * Before anything is set up it shows a welcome page instead: pair a cube,
+ * use the app without one, or sign in to an account (all optional but one).
  */
 
-import { router } from 'expo-router';
+import { router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, Text, View,
@@ -21,9 +22,11 @@ import { EditPage } from '@/components/EditPage';
 import { HomePage } from '@/components/HomePage';
 import { StatsPage } from '@/components/StatsPage';
 import { takenColors } from '@/lib/cubeModes';
+import { showMessage } from '@/lib/dialog';
 import { loadCelebratedToday, loadHints, saveCelebratedToday, saveHints, type Hints } from '@/lib/prefs';
 import { anyTaskStreak, habitRows, secondsToday } from '@/lib/stats';
 import { useCube } from '@/state/CubeContext';
+import { useGoals } from '@/state/GoalsContext';
 import { colors } from '@/theme';
 
 const STATS = 0;
@@ -34,18 +37,30 @@ const WEB = Platform.OS === 'web';
 export default function Main() {
   const cube = useCube();
 
-  if (!cube.ready || (cube.paired && !cube.routinesLoaded && !cube.error)) {
+  if (!cube.ready || (cube.profileUid && !cube.routinesLoaded && !cube.error)) {
     return (
       <View style={styles.center}>
         <ActivityIndicator color={colors.muted} />
       </View>
     );
   }
-  if (!cube.paired) return <PairPrompt error={cube.error} />;
+  if (!cube.profileUid) return <Welcome />;
   return <Pages />;
 }
 
-function PairPrompt({ error }: { error: string | null }) {
+function Welcome() {
+  const cube = useCube();
+  const [busy, setBusy] = useState(false);
+  const withoutCube = async () => {
+    setBusy(true);
+    try {
+      await cube.startWithoutCube();
+    } catch (e) {
+      showMessage('Could not start', (e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <SafeAreaView style={[styles.center, { gap: 20, paddingHorizontal: 40 }]}>
       <View style={styles.dashedCube} />
@@ -56,13 +71,22 @@ function PairPrompt({ error }: { error: string | null }) {
       <Pressable onPress={() => router.push('/pair')} style={styles.primary} accessibilityRole="button">
         <Text style={styles.primaryText}>Pair</Text>
       </Pressable>
-      {error ? <Text style={styles.error}>{error}</Text> : null}
+      <Pressable onPress={withoutCube} disabled={busy} style={styles.secondary} accessibilityRole="button">
+        {busy ? <ActivityIndicator color={colors.muted} /> : <Text style={styles.secondaryText}>No cube? Use it on your phone</Text>}
+      </Pressable>
+      {cube.error ? <Text style={styles.error}>{cube.error}</Text> : null}
+      <Pressable onPress={() => router.push('/account')} style={styles.signIn} accessibilityRole="button">
+        <Text style={styles.signInText}>Have an account? Sign in</Text>
+      </Pressable>
     </SafeAreaView>
   );
 }
 
 function Pages() {
   const cube = useCube();
+  const goals = useGoals();
+  // After joining a shared goal: open on the routine it added.
+  const { r: openRoutine } = useLocalSearchParams<{ r?: string }>();
   const pager = useRef<ScrollViewInstance>(null);
   const [size, setSize] = useState({ width: 0, height: 0 });
   const [page, setPage] = useState(HOME);
@@ -84,6 +108,13 @@ function Pages() {
 
   const routines = cube.routines;
   const current = index < routines.length ? routines[index] : null;
+
+  useEffect(() => {
+    if (typeof openRoutine !== 'string') return;
+    const i = routines.findIndex((x) => x.id === openRoutine);
+    if (i >= 0) setIndex(i);
+    router.setParams({ r: undefined });
+  }, [openRoutine, routines]);
 
   // Keep the index valid when routines are added or removed.
   useEffect(() => {
@@ -178,12 +209,12 @@ function Pages() {
           <Text style={styles.error} numberOfLines={2}>{cube.error}</Text>
         </Pressable>
       ) : null}
-      {cube.link === 'choose' ? (
+      {cube.paired && cube.link === 'choose' ? (
         <Pressable onPress={reconnect} style={styles.errorBar} accessibilityRole="button">
           <Text style={styles.reconnect}>Reconnect to your cube</Text>
         </Pressable>
       ) : null}
-      {cube.link === 'unsupported' ? (
+      {cube.paired && cube.link === 'unsupported' ? (
         <View style={styles.errorBar}>
           <Text style={styles.error}>This browser has no Bluetooth. Open the app in Chrome or Edge.</Text>
         </View>
@@ -221,10 +252,15 @@ function Pages() {
                 loaded={cube.sessionsLoaded}
                 link={cube.link}
                 lastSeenAt={cube.lastSeenAt}
-                cubeName={cube.paired?.name ?? 'Cube'}
+                cubeName={cube.paired?.name ?? null}
+                accountName={cube.account?.signedInAs ?? null}
                 visible={page === STATS}
                 onBack={() => goTo(HOME)}
                 onForget={() => cube.forget()}
+                onPair={() => router.push('/pair')}
+                onAccount={() => router.push('/account')}
+                goals={goals.goals}
+                myUid={goals.myUid}
               />
             </View>
             <View style={{ height: size.height }}>
@@ -240,7 +276,9 @@ function Pages() {
                 onOpenStats={() => goTo(STATS)}
                 onOpenEdit={() => goTo(EDIT)}
                 onCreate={create}
+                onJoin={() => router.push('/join')}
                 sendRoutine={cube.sendRoutine}
+                onPractice={cube.paired ? undefined : (id) => router.push({ pathname: '/practice', params: { r: id } })}
                 cubeModes={cubeModes}
                 activeSlot={activeSlot}
                 putOnCube={cube.putOnCube}
@@ -256,7 +294,10 @@ function Pages() {
                 onChange={(patch) => current && cube.updateRoutine(current.id, patch)}
                 onDelete={() => {
                   if (!current) return;
-                  cube.deleteRoutine(current.id);
+                  const id = current.id;
+                  // A shared routine leaves its goal first, so the others stop waiting for it.
+                  if (current.goalId) goals.leaveGoal(id).catch(() => undefined).finally(() => cube.deleteRoutine(id));
+                  else cube.deleteRoutine(id);
                   setIndex((i) => Math.max(0, i - 1));
                   goTo(HOME);
                 }}
@@ -283,6 +324,10 @@ const styles = StyleSheet.create({
   body: { color: colors.muted, fontSize: 14, lineHeight: 22, textAlign: 'center' },
   primary: { minHeight: 52, minWidth: 200, borderRadius: 999, backgroundColor: colors.text, alignItems: 'center', justifyContent: 'center', paddingHorizontal: 24, marginTop: 8 },
   primaryText: { color: '#000000', fontSize: 15, fontWeight: '500' },
+  secondary: { minHeight: 44, minWidth: 200, alignItems: 'center', justifyContent: 'center' },
+  secondaryText: { color: colors.soft, fontSize: 14 },
+  signIn: { position: 'absolute', bottom: 24, minHeight: 44, justifyContent: 'center', paddingHorizontal: 16 },
+  signInText: { color: colors.faint, fontSize: 12 },
   // In a wide browser window the app stays phone-sized in the middle.
   column: { flex: 1, width: '100%', maxWidth: WEB ? 430 : undefined, alignSelf: 'center' },
   errorBar: { paddingHorizontal: 24, paddingVertical: 8 },

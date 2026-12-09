@@ -1,9 +1,14 @@
 /**
- * App-wide state: anonymous Firebase user, the paired cube, the BLE link,
+ * App-wide state: the Firebase user, the paired cube, the BLE link,
  * routines, recent sessions, and session saving.
  *
  * The paired cube is stored on the phone (AsyncStorage), so after the first
  * pairing the app reconnects and finds its profile with no login.
+ *
+ * Without a cube ("Use without a cube", or signed in to an account on a phone
+ * with no cube paired) the profile is the account's own, or the cube profile
+ * the account was linked to (repo.accountProfile), and sessions are done on
+ * the phone's screen (app/practice.tsx). Accounts are optional (lib/account.ts).
  *
  * Routine edits apply on screen at once and are written to Firestore after a
  * short pause (the edit page has no Save button).
@@ -18,6 +23,12 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 
+import type { ConfirmationResult, User } from 'firebase/auth';
+
+import {
+  accountOf, confirmPhoneCode, continueWithGoogle, createAccount as createFirebaseAccount, signInToAccount,
+  signOutOfAccount, type Account,
+} from '@/lib/account';
 import { cubeBle, type FoundCube, type LinkState } from '@/lib/ble';
 import { ensureSignedIn } from '@/lib/firebase';
 import {
@@ -34,8 +45,10 @@ import { SessionTracker } from '@/lib/sessionTracker';
 import { isoNow, type SessionDoc } from '@/lib/stats';
 
 const PAIRED_KEY = 'pairedCube.v1';
+/** Using the app without a cube: { uid (Firebase user), profile }. */
+const PHONE_KEY = 'phoneProfile.v1';
 /** How far back the stats page reads sessions (the streak is counted within this window). */
-const SESSIONS_DAYS = 180;
+export const SESSIONS_DAYS = 180;
 /** "Use on cube" waits this long for the cube to connect and answer. */
 const SEND_TIMEOUT_MS = 60_000;
 const SAVE_DELAY_MS = 700;
@@ -79,6 +92,23 @@ interface CubeContextValue {
   ready: boolean;
   error: string | null;
   paired: PairedCube | null;
+  /** The profile in use: the paired cube's, or the phone-only one. null: not set up yet. */
+  profileUid: string | null;
+  /** The signed-in user; signedInAs null when there is no account (anonymous). */
+  account: Account | null;
+  /** Start using the app with no cube (sessions on the phone's screen). */
+  startWithoutCube: () => Promise<void>;
+  /** Make an account from this phone's anonymous user (keeps everything). */
+  createAccount: (email: string, password: string) => Promise<void>;
+  /** Switch to an existing account. */
+  signIn: (email: string, password: string) => Promise<void>;
+  /** Google (browser pop-up): makes or signs in to the account. */
+  signInWithGoogle: () => Promise<void>;
+  /** The code texted by lib/account.sendPhoneCode: makes or signs in to the account. */
+  confirmPhone: (confirmation: ConfirmationResult, code: string) => Promise<void>;
+  signOut: () => Promise<void>;
+  /** A session done on the phone's screen. */
+  savePhoneSession: (routineId: string, seconds: number) => void;
   link: LinkState;
   status: CubeStatus | null;
   lastSeenAt: number | null;
@@ -114,6 +144,9 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [anonUid, setAnonUid] = useState<string | null>(null);
   const [paired, setPaired] = useState<PairedCube | null>(null);
+  const [phoneProfile, setPhoneProfile] = useState<string | null>(null);
+  const [account, setAccount] = useState<Account | null>(null);
+  const profileUid = paired?.profileUid ?? phoneProfile;
   const [link, setLink] = useState<LinkState>(cubeBle.state);
   const [status, setStatus] = useState<CubeStatus | null>(null);
   const [lastSeenAt, setLastSeenAt] = useState<number | null>(null);
@@ -139,6 +172,8 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
   const runAgain = useRef(false);
   const pairedRef = useRef<PairedCube | null>(null);
   pairedRef.current = paired;
+  const profileRef = useRef<string | null>(null);
+  profileRef.current = profileUid;
   const routinesRef = useRef<Routine[]>([]);
   routinesRef.current = routines;
   const saveTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
@@ -156,8 +191,22 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
         const user = await ensureSignedIn();
         if (cancelled) return;
         setAnonUid(user.uid);
+        setAccount(accountOf(user));
         const saved = await AsyncStorage.getItem(PAIRED_KEY);
-        if (saved && !cancelled) setPaired(JSON.parse(saved) as PairedCube);
+        if (saved) {
+          if (!cancelled) setPaired(JSON.parse(saved) as PairedCube);
+          return;
+        }
+        // No cube: the phone-only profile this user used last time, or the
+        // account's (looked up once, then remembered for offline starts).
+        const phone = JSON.parse((await AsyncStorage.getItem(PHONE_KEY)) ?? 'null') as { uid: string; profile: string } | null;
+        if (phone?.uid === user.uid) {
+          if (!cancelled) setPhoneProfile(phone.profile);
+        } else if (!user.isAnonymous) {
+          const profile = await repo.accountProfile(user.uid);
+          await AsyncStorage.setItem(PHONE_KEY, JSON.stringify({ uid: user.uid, profile }));
+          if (!cancelled) setPhoneProfile(profile);
+        }
       } catch (e) {
         if (!cancelled) setError(`Could not reach Firebase: ${(e as Error).message}`);
       } finally {
@@ -172,28 +221,22 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
   // ---------- Sessions ----------
 
   const reloadSessions = useCallback(async () => {
-    const p = pairedRef.current;
-    if (!p) return;
+    const uid = profileRef.current;
+    if (!uid) return;
     const since = new Date();
     since.setDate(since.getDate() - SESSIONS_DAYS);
     try {
-      setSessions(await repo.getSessionsSince(p.profileUid, since));
+      setSessions(await repo.getSessionsSince(uid, since));
       setSessionsLoaded(true);
     } catch (e) {
       fail('Could not load your history')(e);
     }
   }, [fail]);
 
-  // ---------- Paired cube: BLE link, routines, sessions ----------
+  // ---------- Paired cube: BLE link and what was last written to its slots ----------
 
   useEffect(() => {
     cubeBle.use(paired?.deviceId ?? null).catch(() => undefined);
-    setRoutinesLoaded(false);
-    setSessionsLoaded(false);
-    setRoutines([]);
-    setSessions([]);
-    setCubeModes(null);
-    setModesMissing(false);
     syncRecord.current = null;
     if (!paired) return;
     let cancelled = false;
@@ -203,7 +246,25 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
         if (!cancelled && raw) syncRecord.current = JSON.parse(raw) as SyncRecord;
       })
       .catch(() => undefined);
-    Promise.all([repo.loadRoutines(paired.profileUid), repo.loadCubeModes(paired.profileUid)])
+    return () => {
+      cancelled = true;
+    };
+  }, [paired]);
+
+  // ---------- Profile: routines, cube modes, sessions ----------
+  // A phone-only person who pairs a new cube keeps the same profile, so
+  // nothing reloads then.
+
+  useEffect(() => {
+    setRoutinesLoaded(false);
+    setSessionsLoaded(false);
+    setRoutines([]);
+    setSessions([]);
+    setCubeModes(null);
+    setModesMissing(false);
+    if (!profileUid) return;
+    let cancelled = false;
+    Promise.all([repo.loadRoutines(profileUid), repo.loadCubeModes(profileUid)])
       .then(([list, rawModes]) => {
         if (cancelled) return;
         setRoutines(list);
@@ -216,7 +277,7 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [paired, reloadSessions, fail]);
+  }, [profileUid, reloadSessions, fail]);
 
   // ---------- Housekeeping: clock, logged sessions, mode slots ----------
   // Runs one at a time (BLE commands must not overlap). Everything it reads
@@ -424,10 +485,14 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
         }
       }
       const cubeStatus = await cubeBle.pair(found.id);
-      const profileUid = await repo.linkCube(uid, cubeStatus.id!);
+      // A new cube joins this user's profile (so phone-only history carries
+      // over); a cube that already has an owner brings its own profile.
+      const profileUid = await repo.linkCube(uid, cubeStatus.id!, profileRef.current);
       const next: PairedCube = { deviceId: found.id, cubeId: cubeStatus.id!, name: found.name, profileUid };
       await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify(next));
+      await AsyncStorage.removeItem(PHONE_KEY);
       setPaired(next);
+      setPhoneProfile(null);
     },
     [anonUid],
   );
@@ -455,10 +520,92 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
     }
   }, [fail]);
 
+  /** No cube on this phone: the account's profile (or this user's own). */
+  const switchToPhoneProfile = useCallback(async (uid: string) => {
+    const profile = await repo.accountProfile(uid);
+    await AsyncStorage.setItem(PHONE_KEY, JSON.stringify({ uid, profile }));
+    setPhoneProfile(profile);
+  }, []);
+
   const forget = useCallback(async () => {
     await AsyncStorage.removeItem(PAIRED_KEY);
     setPaired(null);
+    // With an account, keep going without the cube; otherwise start over.
+    const user = account;
+    if (user?.signedInAs) await switchToPhoneProfile(user.uid).catch(fail('Could not load your account'));
+  }, [account, switchToPhoneProfile, fail]);
+
+  const startWithoutCube = useCallback(async () => {
+    const user = await ensureSignedIn();
+    setAnonUid(user.uid);
+    setAccount(accountOf(user));
+    await switchToPhoneProfile(user.uid);
+    setError(null);
+  }, [switchToPhoneProfile]);
+
+  // ---------- Account (optional) ----------
+
+  const accountRef = useRef<Account | null>(null);
+  useEffect(() => {
+    accountRef.current = account;
+  }, [account]);
+
+  /** After any sign-in: the same user now with an account, or another user (an account made before). */
+  const adoptUser = useCallback(async (user: User) => {
+    const before = accountRef.current?.uid;
+    setAnonUid(user.uid);
+    setAccount(accountOf(user));
+    // Same user: the profile and a paired cube stay as they are.
+    if (user.uid === before) return;
+    const p = pairedRef.current;
+    if (p) {
+      // This phone's cube: link the account to it, so the account finds the
+      // cube's history from any phone.
+      await repo.linkCube(user.uid, p.cubeId);
+      return;
+    }
+    await switchToPhoneProfile(user.uid);
+  }, [switchToPhoneProfile]);
+
+  const createAccount = useCallback(
+    async (email: string, password: string) => adoptUser(await createFirebaseAccount(email, password)),
+    [adoptUser],
+  );
+  const signIn = useCallback(
+    async (email: string, password: string) => adoptUser(await signInToAccount(email, password)),
+    [adoptUser],
+  );
+  const signInWithGoogle = useCallback(async () => adoptUser(await continueWithGoogle()), [adoptUser]);
+  const confirmPhone = useCallback(
+    async (confirmation: ConfirmationResult, code: string) => adoptUser(await confirmPhoneCode(confirmation, code)),
+    [adoptUser],
+  );
+
+  const signOut = useCallback(async () => {
+    const user = await signOutOfAccount();
+    setAnonUid(user.uid);
+    setAccount(accountOf(user));
+    const p = pairedRef.current;
+    if (p) {
+      // The cube is still paired with this phone: the new anonymous user needs its link too.
+      await repo.linkCube(user.uid, p.cubeId);
+      return;
+    }
+    await AsyncStorage.removeItem(PHONE_KEY);
+    setPhoneProfile(null);
   }, []);
+
+  const savePhoneSession = useCallback(
+    (routineId: string, seconds: number) => {
+      const uid = profileRef.current;
+      const routine = routinesRef.current.find((r) => r.id === routineId);
+      if (!uid || !routine) return;
+      const docData = repo.sessionDoc(displayName(routine), seconds, routine.color, routine.id, 'phone');
+      setSessions((list) => [docData, ...list]); // Show it now; Firestore follows.
+      repo.saveSessionDoc(uid, docData).catch(fail('Session not saved'));
+    },
+    [fail],
+  );
 
   // ---------- Routines ----------
 
@@ -471,9 +618,9 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
         id,
         setTimeout(() => {
           timers.delete(id);
-          const p = pairedRef.current;
+          const uid = profileRef.current;
           const routine = routinesRef.current.find((r) => r.id === id);
-          if (p && routine) repo.saveRoutine(p.profileUid, routine).catch(fail('Routine not saved'));
+          if (uid && routine) repo.saveRoutine(uid, routine).catch(fail('Routine not saved'));
         }, SAVE_DELAY_MS),
       );
     },
@@ -552,8 +699,8 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
         const fallback = next.find((r) => slotOf(modes, r.id) < 0)?.id;
         saveModes(removeFromCube(modes, id, fallback) ?? modes.map((m) => (m === id ? null : m)));
       }
-      const p = pairedRef.current;
-      if (p) await repo.deleteRoutine(p.profileUid, id).catch(fail('Routine not deleted'));
+      const uid = profileRef.current;
+      if (uid) await repo.deleteRoutine(uid, id).catch(fail('Routine not deleted'));
     },
     [fail, saveModes],
   );
@@ -638,14 +785,16 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
 
   const value = useMemo<CubeContextValue>(
     () => ({
-      ready, error, paired, link, status, lastSeenAt, routines, routinesLoaded, sessions, sessionsLoaded,
+      ready, error, paired, profileUid, account, link, status, lastSeenAt, routines, routinesLoaded, sessions, sessionsLoaded,
       cubeModes, cubeHasModes: typeof status?.mv === 'number',
-      pair, forget, reconnect, createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube,
+      pair, forget, reconnect, startWithoutCube, createAccount, signIn, signInWithGoogle, confirmPhone, signOut,
+      savePhoneSession, createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube,
       reloadSessions, clearError,
     }),
-    [ready, error, paired, link, status, lastSeenAt, routines, routinesLoaded, sessions, sessionsLoaded, cubeModes,
-      pair, forget, reconnect, createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube,
-      reloadSessions, clearError],
+    [ready, error, paired, profileUid, account, link, status, lastSeenAt, routines, routinesLoaded, sessions, sessionsLoaded,
+      cubeModes, pair, forget, reconnect, startWithoutCube, createAccount, signIn, signInWithGoogle, confirmPhone,
+      signOut, savePhoneSession,
+      createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube, reloadSessions, clearError],
   );
 
   return <CubeContext.Provider value={value}>{children}</CubeContext.Provider>;

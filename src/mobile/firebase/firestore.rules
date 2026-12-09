@@ -1,6 +1,7 @@
 rules_version = '2';
 
-// Firestore rules for the Breathing Cube iPhone app (anonymous auth, no login).
+// Firestore rules for the Breathing Cube app (anonymous auth; an email
+// account is optional, see src/mobile/src/lib/account.ts).
 //
 // The Flask server uses the Admin SDK, which ignores these rules, so the web
 // app keeps working unchanged. Publishing this file REPLACES the project's
@@ -35,7 +36,9 @@ service cloud.firestore {
     match /cubes/{cubeId} {
       allow get: if signedIn();                 // Knowing the ID is the "key".
       allow list: if false;                     // No browsing other cubes.
-      allow create: if signedIn() && request.resource.data['user uid'] == request.auth.uid;
+      // A new cube belongs to the profile its first phone uses (its own
+      // user, or the profile it reached through devices/{uid}).
+      allow create: if canUseProfile(request.resource.data['user uid']);
       allow update, delete: if false;           // Re-linking is done from the server/console.
     }
 
@@ -56,6 +59,51 @@ service cloud.firestore {
     match /session_history/{profileUid}/sessions/{sessionId} {
       allow read, create: if canUseProfile(profileUid);
       allow update, delete: if false;
+    }
+
+    // ---------- Shared goals (src/lib/goals.ts), at most 4 people ----------
+
+    function goalMembers(goalId) {
+      return get(/databases/$(database)/documents/goals/$(goalId)).data.members;
+    }
+
+    // One of the profiles this phone may use is in the list.
+    function inMembers(members) {
+      return signedIn() && (
+        request.auth.uid in members ||
+        (exists(/databases/$(database)/documents/devices/$(request.auth.uid)) &&
+         get(/databases/$(database)/documents/devices/$(request.auth.uid)).data.profile in members)
+      );
+    }
+
+    // goals/{goalId}: { name, routine, members: [profileUid], created_by, created_at }
+    match /goals/{goalId} {
+      allow get: if signedIn();                 // The invite link is the "key".
+      allow list: if false;                     // No browsing other people's goals.
+      allow create: if canUseProfile(request.resource.data.created_by) &&
+        request.resource.data.members == [request.resource.data.created_by];
+      // Only the member list changes: you add yourself (while there is room)
+      // or take yourself off. Nobody can add or remove someone else.
+      allow update: if signedIn() &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['members']) &&
+        request.resource.data.members.size() <= 4 && (
+          (request.resource.data.members.size() == resource.data.members.size() + 1 &&
+           request.resource.data.members.hasAll(resource.data.members) &&
+           canUseProfile(request.resource.data.members[request.resource.data.members.size() - 1])) ||
+          (request.resource.data.members.size() == resource.data.members.size() - 1 &&
+           resource.data.members.hasAll(request.resource.data.members) &&
+           canUseProfile(resource.data.members.removeAll(request.resource.data.members)[0]))
+        );
+      // The last person to leave removes it.
+      allow delete: if resource.data.members.size() == 1 && canUseProfile(resource.data.members[0]);
+
+      // goals/{goalId}/members/{profileUid}: { name, joined_at, days: { date: seconds }, updated_at }
+      // Everyone in the goal reads all of them; each writes only their own.
+      match /members/{profileUid} {
+        allow read: if inMembers(goalMembers(goalId));
+        allow create, update: if canUseProfile(profileUid) && profileUid in goalMembers(goalId);
+        allow delete: if canUseProfile(profileUid);
+      }
     }
   }
 }

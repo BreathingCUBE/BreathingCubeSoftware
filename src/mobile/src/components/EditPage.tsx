@@ -12,6 +12,7 @@ import { Pressable, ScrollView, StyleSheet, Text, TextInput, View, type ScrollVi
 import { SwapSheet, type SlotView } from '@/components/CubeModes';
 import { Check, Chevron } from '@/components/icons';
 import { GlowCube } from '@/components/GlowCube';
+import { SharedGoal } from '@/components/SharedGoal';
 import { CUBE_SLOTS } from '@/lib/cubeModes';
 import { confirmAction } from '@/lib/dialog';
 import { PALETTE, PALETTE_NAMES, TASK_NAME_MAX, displayColor, normalizeColor } from '@/lib/protocol';
@@ -70,10 +71,10 @@ export function EditPage(props: EditProps) {
   const cubeHelp = cubeNote || (onCube
     ? onlyMode
       ? 'Mode 1 of your cube, and its only one: add another before taking this off.'
-      : `Mode ${cubeSlot + 1} of ${CUBE_SLOTS}${slots?.[cubeSlot]?.active ? ', active now' : ''}. On the cube, tap the top and then the side to switch modes.`
+      : `Mode ${cubeSlot + 1} of ${CUBE_SLOTS}${slots?.[cubeSlot]?.active ? ', active now' : ''}. To switch modes, tap the cube once on the table, then tap its top.`
     : used >= CUBE_SLOTS
       ? `Your cube holds ${CUBE_SLOTS} modes: turning this on asks which one to replace.`
-      : `${used} of ${CUBE_SLOTS} modes on your cube. Turn on to switch to it on the cube with a side tap.`);
+      : `${used} of ${CUBE_SLOTS} modes on your cube. Turn on to pick it on the cube.`);
 
   return (
     <View style={styles.page}>
@@ -146,6 +147,8 @@ export function EditPage(props: EditProps) {
               </View>
             </Pressable>
           ) : null}
+
+          <SharedGoal key={routine.id} routine={routine} pad={pad} />
 
           <Section pad={pad} label="Light colour">
             <View style={styles.swatches}>

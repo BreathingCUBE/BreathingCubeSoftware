@@ -44,3 +44,18 @@ export async function loadCelebratedToday(today: Date = new Date()): Promise<str
 export function saveCelebratedToday(ids: string[], today: Date = new Date()): Promise<void> {
   return AsyncStorage.setItem(CELEBRATED_KEY, JSON.stringify({ date: dayKey(today), ids })).catch(() => undefined);
 }
+
+const GOAL_NAME_KEY = 'goalName.v1';
+
+/** The name you last gave a shared goal (the others see it). */
+export async function loadGoalName(): Promise<string> {
+  try {
+    return (await AsyncStorage.getItem(GOAL_NAME_KEY)) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function saveGoalName(name: string): Promise<void> {
+  return AsyncStorage.setItem(GOAL_NAME_KEY, name.trim()).catch(() => undefined);
+}

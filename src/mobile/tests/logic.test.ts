@@ -437,3 +437,101 @@ test('a stopwatch keeps its own colour, which identifies its mode', () => {
   assert.ok(takenColors(['s', null, null, null, null], [sw]).has('#0000ffff'), 'its colour is taken');
   assert.notEqual(placeOnCube(['s', null, null, null, null], [sw, blueTimer], 't')!.recolor, null, 'a blue timer gets another colour');
 });
+
+test('shared goals: a day counts once everyone in it has done 2 minutes', async () => {
+  const { goalDay, goalNote, goalStreak, orderMembers, GOAL_MAX_PEOPLE } = await import('../src/lib/goals.ts');
+  const { dayKey } = await import('../src/lib/stats.ts');
+  assert.equal(GOAL_MAX_PEOPLE, 4);
+  const today = new Date(2026, 11, 9, 20, 0);
+  const key = (back: number) => dayKey(new Date(2026, 11, 9 - back));
+  const joined = (back: number) => new Date(2026, 11, 9 - back, 9, 0).toISOString();
+  const me = { uid: 'me', name: 'Parry', joinedAt: joined(10), days: { [key(0)]: 300, [key(1)]: 120, [key(2)]: 600 } };
+  const sam = { uid: 'sam', name: 'Sam', joinedAt: joined(5), days: { [key(0)]: 60, [key(1)]: 125, [key(2)]: 200 } };
+  const alex = { uid: 'alex', name: 'Alex', joinedAt: joined(1), days: { [key(1)]: 130 } };
+  const all = [alex, sam, me];
+
+  assert.deepEqual(orderMembers(all, 'me').map((m) => m.uid), ['me', 'sam', 'alex'], 'you first, then by join date');
+  const d0 = goalDay(all, key(0), 'me');
+  assert.deepEqual(d0.people.map((p) => [p.name, p.done]), [['You', true], ['Sam', false], ['Alex', false]]);
+  assert.deepEqual([d0.doneCount, d0.allDone], [1, false]);
+  assert.equal(goalDay(all, key(1), 'me').allDone, true, '2 minutes each, whatever the goal time');
+  const d2 = goalDay(all, key(2), 'me');
+  assert.equal(d2.people.length, 2, 'Alex had not joined yet');
+  assert.equal(d2.allDone, true);
+  assert.equal(goalDay(all, key(7), 'me').people.length, 1, 'before Sam joined: just you');
+
+  // Today is not complete yet, so the streak ends yesterday; days with only you do not count.
+  assert.equal(goalStreak(all, 'me', today), 2);
+  assert.equal(goalNote(d0, 2), '1 of 3 today');
+  assert.equal(goalNote(goalDay(all, key(1), 'me'), 2), '2 days together');
+  assert.equal(goalNote(goalDay([me], key(0), 'me'), 0), 'Just you so far');
+});
+
+test('shared goals: your daily totals, invite links and names', async () => {
+  const { inviteLink, memberDays, namesText, parseInvite, sameDays } = await import('../src/lib/goals.ts');
+  const { dayKey } = await import('../src/lib/stats.ts');
+  const today = new Date(2026, 11, 9, 20, 0);
+  const at = (back: number, h: number) => new Date(2026, 11, 9 - back, h, 0).toISOString();
+  const sessions = [
+    { task: 'Breathe', elapsed_time: 90, timestamp: at(0, 8), routine_id: 'r1' },
+    { task: 'Breathe', elapsed_time: 60, timestamp: at(0, 18), routine_id: 'r1' },
+    { task: 'Read', elapsed_time: 900, timestamp: at(0, 9), routine_id: 'r2' },
+  ];
+  const old = dayKey(new Date(2026, 9, 1));
+  const stale = dayKey(new Date(2026, 11, 7));
+  const days = memberDays({ [old]: 300, [stale]: 50 }, sessions, { id: 'r1', name: 'Breathe' }, 30, today);
+  assert.deepEqual(days, { [old]: 300, [dayKey(today)]: 150 }, 'adds today, keeps days older than the window, drops a day with no sessions');
+  assert.ok(sameDays(days, { [dayKey(today)]: 150, [old]: 300 }));
+  assert.ok(!sameDays(days, { [old]: 300 }));
+
+  const id = 'AbCdEf0123456789XYZa';
+  assert.equal(inviteLink(id), `https://the-cube-7885.web.app/join?g=${id}`);
+  assert.equal(parseInvite(inviteLink(id)), id);
+  assert.equal(parseInvite(`Do "Breathe" with me: ${inviteLink(id)} `), id, 'link inside a message');
+  assert.equal(parseInvite(` ${id} `), id, 'bare code');
+  assert.equal(parseInvite('hello there'), null);
+  assert.equal(namesText(['You', 'Sam', 'Alex']), 'You, Sam and Alex');
+  assert.equal(namesText(['You']), 'You');
+});
+
+test('routines remember their shared goal, and leaving clears it in Firestore', () => {
+  const r = newRoutine('r1', '2026-12-01T00:00:00.000Z', 'Breathe');
+  assert.equal(fromDoc('r1', toDoc({ ...r, goalId: 'g123' })).goalId, 'g123');
+  assert.equal(toDoc(r).goal_id, null, 'a merged save must overwrite an old goal id');
+  assert.equal(fromDoc('r1', toDoc(r)).goalId, undefined);
+});
+
+test('practice on the phone follows the cube: breathe, still light, then finish or count on', async () => {
+  const { practiceState } = await import('../src/lib/practice.ts');
+  const { PALETTE } = await import('../src/lib/protocol.ts');
+  const timer = { ...newRoutine('t', 'x', 'Breathe'), goalMinutes: 10, breatheMinutes: 3, continueAfter: false };
+  assert.deepEqual(
+    [practiceState(timer, 0).light, practiceState(timer, 179).light, practiceState(timer, 181).light],
+    ['breathe', 'breathe', 'still'],
+  );
+  const mid = practiceState(timer, 150);
+  assert.deepEqual([mid.clock, mid.countingDown, mid.counts, mid.finished], [450, true, true, false]);
+  assert.equal(practiceState(timer, 119).counts, false, 'counts from 2 minutes, like the cube');
+  const over = practiceState(timer, 700);
+  assert.deepEqual([over.finished, over.seconds, over.light], [true, 600, 'off'], 'stops at the goal and is saved at the goal time');
+  const on = practiceState({ ...timer, continueAfter: true }, 700);
+  assert.deepEqual([on.finished, on.seconds, on.light, on.countingDown, on.clock], [false, 700, 'dim', false, 700]);
+
+  const sw = { ...newRoutine('s', 'x', 'Study'), mode: 'stopwatch' as const, color: PALETTE[1], colorEveryMinutes: 10, stillLight: false };
+  assert.deepEqual([practiceState(sw, 30).light, practiceState(sw, 30).countingDown, practiceState(sw, 5000).finished], ['breathe', false, false]);
+  assert.equal(practiceState(sw, 599).color, PALETTE[1]);
+  assert.equal(practiceState(sw, 600).color, PALETTE[2], 'moves along the palette like the cube');
+  assert.equal(practiceState({ ...sw, colorEveryMinutes: 0 }, 6000).color, PALETTE[1]);
+  assert.equal(practiceState({ ...sw, stillLight: true }, 10).light, 'still');
+});
+
+test('phone sign-in numbers are cleaned to the international form Firebase wants', async () => {
+  const { normalizePhone } = await import('../src/lib/phone.ts');
+  assert.equal(normalizePhone('+1 (604) 555-0123'), '+16045550123');
+  assert.equal(normalizePhone(' +44 20 7946 0958 '), '+442079460958');
+  assert.equal(normalizePhone('+86 138.0013.8000'), '+8613800138000');
+  assert.equal(normalizePhone('604 555 0123'), null, 'needs the country code');
+  assert.equal(normalizePhone('+0 604 555 0123'), null);
+  assert.equal(normalizePhone('+1 555'), null, 'too short');
+  assert.equal(normalizePhone('+1 604 555 0123 ext 4'), null);
+});

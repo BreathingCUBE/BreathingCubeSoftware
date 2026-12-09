@@ -5,7 +5,8 @@
  * are taken, the person picks one to replace. The squares top left are the
  * cube's 5 modes. The last slide creates a new routine. "Done today" shows
  * once a routine reaches 2 minutes today, with a one-time ring of light the
- * first time it is seen.
+ * first time it is seen. Without a cube, tapping the name starts the routine
+ * on the phone's screen instead (onPractice).
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -37,7 +38,11 @@ export interface HomeProps {
   onOpenStats: () => void;
   onOpenEdit: () => void;
   onCreate: () => void;
+  /** Open "Join a shared goal" (paste an invite link). */
+  onJoin: () => void;
   sendRoutine: (id: string) => Promise<SendOutcome>;
+  /** No cube: tapping a routine starts it on the phone's screen. */
+  onPractice?: (id: string) => void;
   /** Routine in each cube mode slot; null when the cube has no mode slots (older firmware). */
   cubeModes: CubeModes | null;
   activeSlot: number | null;
@@ -59,6 +64,9 @@ export function HomePage(props: HomeProps) {
   const [note, setNote] = useState('');
   const [showBattery, setShowBattery] = useState(false);
   const [swapFor, setSwapFor] = useState<Routine | null>(null);
+  // Slides take the list's full height, so each routine sits in the middle
+  // (in a browser the list's cells otherwise keep their natural height).
+  const [height, setHeight] = useState(0);
   const slots = slotViews(props.cubeModes, routines, props.activeSlot);
   const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
 
@@ -156,6 +164,7 @@ export function HomePage(props: HomeProps) {
       <FlatList
         ref={list}
         style={{ flex: 1 }}
+        onLayout={(e) => setHeight(e.nativeEvent.layout.height)}
         data={items}
         horizontal
         pagingEnabled
@@ -166,13 +175,14 @@ export function HomePage(props: HomeProps) {
         onMomentumScrollEnd={onScrollEnd}
         scrollEventThrottle={Platform.OS === 'web' ? 50 : undefined}
         onScroll={Platform.OS === 'web' ? onWebScroll : undefined}
-        extraData={[send, props.doneToday, props.celebrated, props.visible, index, props.cubeModes, props.activeSlot]}
+        extraData={[send, height, props.doneToday, props.celebrated, props.visible, index, props.cubeModes, props.activeSlot]}
         renderItem={({ item, index: i }) =>
           item === NEW ? (
-            <NewSlide width={width} onCreate={props.onCreate} />
+            <NewSlide width={width} height={height} onCreate={props.onCreate} onJoin={props.onJoin} />
           ) : (
             <RoutineSlide
               width={width}
+              height={height}
               routine={item}
               phase={send?.id === item.id ? send.phase : null}
               done={props.doneToday.has(item.id)}
@@ -180,7 +190,8 @@ export function HomePage(props: HomeProps) {
               active={props.cubeModes ? slotOf(props.cubeModes, item.id) === props.activeSlot : false}
               celebrate={props.visible && i === index && props.doneToday.has(item.id) && !props.celebrated.includes(item.id)}
               onCelebrated={() => props.onCelebrated(item.id)}
-              onPress={() => sendNow(item)}
+              practice={!!props.onPractice}
+              onPress={() => (props.onPractice ? props.onPractice(item.id) : sendNow(item))}
             />
           )
         }
@@ -226,8 +237,9 @@ function FadeLabel({ text, hidden }: { text: string; hidden: boolean }) {
   return <Animated.Text style={[type.label, { opacity }]}>{text}</Animated.Text>;
 }
 
-function RoutineSlide({ width, routine, phase, done, cubeSlot, active, celebrate, onCelebrated, onPress }: {
+function RoutineSlide({ width, height, routine, phase, done, cubeSlot, active, celebrate, onCelebrated, practice, onPress }: {
   width: number;
+  height: number;
   routine: Routine;
   phase: 'sending' | 'sent' | null;
   done: boolean;
@@ -235,6 +247,8 @@ function RoutineSlide({ width, routine, phase, done, cubeSlot, active, celebrate
   active: boolean; // the cube's active mode
   celebrate: boolean;
   onCelebrated: () => void;
+  /** Tapping starts it on the phone (no cube). */
+  practice: boolean;
   onPress: () => void;
 }) {
   const color = displayColor(routine.color);
@@ -290,17 +304,19 @@ function RoutineSlide({ width, routine, phase, done, cubeSlot, active, celebrate
     ? 'Sending to your cube…'
     : sent
       ? 'Active on your cube'
-      : [done ? 'Done today' : routineSubtitle(routine), onCube].filter(Boolean).join(' · ');
+      : practice
+        ? done ? 'Done today' : `${routineSubtitle(routine)} · tap to start`
+        : [done ? 'Done today' : routineSubtitle(routine), onCube].filter(Boolean).join(' · ');
 
   return (
-    <View style={[styles.slide, { width }]}>
+    <View style={[styles.slide, { width, height: height || undefined }]}>
       <GlowCube color={color} pattern={routine.pattern} still={showsStillLight(routine)} flashKey={flashKey} flashes={flashes} ringKey={ringKey} />
       <View style={styles.under}>
         <Pressable
           onPress={onPress}
           disabled={sending}
           accessibilityRole="button"
-          accessibilityLabel={`Use ${displayName(routine)} on cube`}
+          accessibilityLabel={practice ? `Start ${displayName(routine)}` : `Use ${displayName(routine)} on cube`}
           accessibilityState={{ busy: sending }}
           style={[styles.pill, sent && styles.pillSent]}
         >
@@ -323,16 +339,18 @@ function RoutineSlide({ width, routine, phase, done, cubeSlot, active, celebrate
   );
 }
 
-function NewSlide({ width, onCreate }: { width: number; onCreate: () => void }) {
+function NewSlide({ width, height, onCreate, onJoin }: { width: number; height: number; onCreate: () => void; onJoin: () => void }) {
   return (
-    <View style={[styles.slide, { width }]}>
+    <View style={[styles.slide, { width, height: height || undefined }]}>
       <View style={styles.newCube} />
       <View style={styles.under}>
         <Pressable onPress={onCreate} style={[styles.pill, styles.pillNew]} accessibilityRole="button" accessibilityLabel="New routine">
           <Plus size={16} color={colors.soft} />
           <Text style={[styles.pillText, { color: colors.soft }]}>New</Text>
         </Pressable>
-        <View style={styles.metaRow} />
+        <Pressable onPress={onJoin} style={styles.metaRow} hitSlop={12} accessibilityRole="button">
+          <Text style={styles.joinText}>Join a shared goal</Text>
+        </Pressable>
       </View>
     </View>
   );
@@ -358,6 +376,7 @@ const styles = StyleSheet.create({
   newCube: { width: 184, height: 184, borderRadius: 44, borderWidth: 1, borderStyle: 'dashed', borderColor: '#4A4A4A' },
   metaRow: { minHeight: 20, flexDirection: 'row', alignItems: 'center', gap: 8 },
   meta: { color: colors.muted, fontSize: 13, letterSpacing: 0.3 },
+  joinText: { color: colors.muted, fontSize: 13, letterSpacing: 0.3, textDecorationLine: 'underline' },
   doneBadge: { width: 18, height: 18, borderRadius: 9, backgroundColor: colors.text, alignItems: 'center', justifyContent: 'center' },
   note: { color: colors.muted, fontSize: 12, textAlign: 'center', minHeight: 18, paddingHorizontal: 32 },
   dots: { flexDirection: 'row', justifyContent: 'center', paddingTop: 8 },

@@ -4,7 +4,12 @@
  * that day, ring = some practice, faint = none). Swipe the dots sideways to
  * see earlier weeks. Tap a dot to see that day: minutes, number of sessions,
  * and a strip showing when each session happened and how long it was.
- * History syncs automatically; there is no sync button.
+ * History syncs automatically; there is no sync button. At the bottom, small:
+ * the paired cube (tap to forget it) or "Pair a cube", and the optional account.
+ *
+ * A shared routine (goals.ts) fills its dot from the bottom as each person
+ * does their 2 minutes: a third per person in a group of three, full white
+ * once everyone has. Its day detail lists who has done it.
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -13,9 +18,13 @@ import { Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View }
 import { Chevron } from '@/components/icons';
 import type { LinkState } from '@/lib/ble';
 import { confirmAction } from '@/lib/dialog';
+import { goalDay, goalNote, goalStreak, type GoalDay } from '@/lib/goals';
 import { displayColor } from '@/lib/protocol';
 import { displayName, type Routine } from '@/lib/routines';
-import { axisMaxMinutes, spreadBars, weekRows, weeksOfHistory, type HabitRow, type SessionDoc, type WeekDay } from '@/lib/stats';
+import {
+  axisMaxMinutes, dayKey, spreadBars, weekRows, weeksOfHistory, type HabitRow, type SessionDoc, type WeekDay,
+} from '@/lib/stats';
+import type { GoalView } from '@/state/GoalsContext';
 import { colors, type } from '@/theme';
 
 const DOT = 22;
@@ -38,10 +47,24 @@ export interface StatsProps {
   loaded: boolean;
   link: LinkState;
   lastSeenAt: number | null;
-  cubeName: string;
+  /** null: no cube paired (using the app on the phone). */
+  cubeName: string | null;
+  /** What the account is known by (email or phone); null: no account (anonymous). */
+  accountName: string | null;
   visible: boolean;
   onBack: () => void;
   onForget: () => void;
+  onPair: () => void;
+  onAccount: () => void;
+  /** Shared goals by id, and this profile's uid in them. */
+  goals: Map<string, GoalView>;
+  myUid: string | null;
+}
+
+/** A shared routine's row: each day of the week as the group saw it (null: you were not in it yet). */
+interface SharedRow {
+  days: (GoalDay | null)[];
+  note: string;
 }
 
 export function StatsPage(props: StatsProps) {
@@ -66,9 +89,27 @@ export function StatsPage(props: StatsProps) {
     [props.sessions, props.routines, weeksBack, props.now],
   );
   const notes = new Map(props.rows.map((r) => [r.id, r]));
+  const { goals, myUid, routines, now } = props;
+  const shared = useMemo(() => {
+    const out = new Map<string, SharedRow>();
+    if (!myUid) return out;
+    for (const routine of routines) {
+      const goal = routine.goalId ? goals.get(routine.goalId) : undefined;
+      const row = week.find((w) => w.id === routine.id);
+      if (!goal || goal.gone || !row) continue;
+      const inIt = (d: GoalDay) => (d.people.some((p) => p.isMe) ? d : null);
+      const today = goalDay(goal.members, dayKey(now), myUid);
+      out.set(routine.id, {
+        days: row.days.map((d) => inIt(goalDay(goal.members, d.date, myUid))),
+        note: goalNote(today, goalStreak(goal.members, myUid, now)),
+      });
+    }
+    return out;
+  }, [goals, myUid, routines, now, week]);
   const selectedId = selected.id && props.routines.some((r) => r.id === selected.id) ? selected.id : props.routines[0]?.id ?? null;
   const selectedRoutine = props.routines.find((r) => r.id === selectedId) ?? null;
   const selectedDay = week.find((w) => w.id === selectedId)?.days[selected.day] ?? null;
+  const selectedGroup = (selectedId && shared.get(selectedId)?.days[selected.day]) || null;
 
   // Latest values for the pan handlers, which are made once.
   const paging = useRef({ weeksBack, maxWeeksBack });
@@ -153,6 +194,7 @@ export function StatsPage(props: StatsProps) {
                     key={routine.id}
                     routine={routine}
                     note={note}
+                    shared={shared.get(routine.id)}
                     days={row.days}
                     selectedDay={routine.id === selectedId ? selected.day : null}
                     isThisWeek={weeksBack === 0}
@@ -170,24 +212,43 @@ export function StatsPage(props: StatsProps) {
         </View>
 
         {selectedRoutine && selectedDay ? (
-          <DayDetail routine={selectedRoutine} day={selectedDay} isToday={weeksBack === 0 && selected.day === 6} />
+          <DayDetail routine={selectedRoutine} day={selectedDay} group={selectedGroup} isToday={weeksBack === 0 && selected.day === 6} />
         ) : null}
 
-        <Text style={styles.sync} accessibilityLiveRegion="polite">{syncText(props.link, props.lastSeenAt)}</Text>
+        {props.cubeName ? (
+          <Text style={styles.sync} accessibilityLiveRegion="polite">{syncText(props.link, props.lastSeenAt)}</Text>
+        ) : null}
       </View>
 
-      <Pressable
-        onPress={() =>
-          confirmAction(
-            `Forget ${props.cubeName}?`, 'The app stops connecting to this cube. Your routines and history stay saved.', 'Forget', props.onForget,
-          )
-        }
-        style={styles.cube}
-        accessibilityRole="button"
-        accessibilityLabel={`Paired cube ${props.cubeName}. Double tap to forget it`}
-      >
-        <Text style={styles.cubeText}>{props.cubeName}</Text>
-      </Pressable>
+      <View style={styles.footer}>
+        {props.cubeName ? (
+          <Pressable
+            onPress={() =>
+              confirmAction(
+                `Forget ${props.cubeName}?`, 'The app stops connecting to this cube. Your routines and history stay saved.', 'Forget', props.onForget,
+              )
+            }
+            style={styles.cube}
+            accessibilityRole="button"
+            accessibilityLabel={`Paired cube ${props.cubeName}. Double tap to forget it`}
+          >
+            <Text style={styles.cubeText}>{props.cubeName}</Text>
+          </Pressable>
+        ) : (
+          <Pressable onPress={props.onPair} style={styles.cube} accessibilityRole="button">
+            <Text style={styles.cubeText}>Pair a cube</Text>
+          </Pressable>
+        )}
+        <Text style={styles.cubeText} accessibilityElementsHidden importantForAccessibility="no">·</Text>
+        <Pressable
+          onPress={props.onAccount}
+          style={styles.cube}
+          accessibilityRole="button"
+          accessibilityLabel={props.accountName ? `Account: ${props.accountName}` : 'Account (optional)'}
+        >
+          <Text style={styles.cubeText} numberOfLines={1}>{props.accountName ?? 'Account'}</Text>
+        </Pressable>
+      </View>
 
       <Pressable onPress={props.onBack} style={styles.back} accessibilityRole="button" accessibilityLabel="Back to routines">
         <Chevron direction="up" />
@@ -199,15 +260,16 @@ export function StatsPage(props: StatsProps) {
 function HabitLine(props: {
   routine: Routine;
   note: HabitRow;
+  shared?: SharedRow;
   days: WeekDay[];
   selectedDay: number | null;
   isThisWeek: boolean;
   onSelect: (day: number) => void;
 }) {
   const { routine, note: row } = props;
-  const note = row.doneToday
+  const note = props.shared ? props.shared.note : row.doneToday
     ? row.streak > 1 ? `${row.streak} days in a row` : 'day 1'
-    : row.streak > 0 ? `${row.streak} days in a row`
+    : row.streak > 0 ? `${row.streak} ${row.streak === 1 ? 'day' : 'days'} in a row`
       : row.lastDoneDaysAgo === null ? 'Not yet'
         : row.lastDoneDaysAgo === 1 ? 'Last: yesterday' : `Last: ${row.lastDoneDaysAgo} days ago`;
 
@@ -224,6 +286,7 @@ function HabitLine(props: {
         {props.days.map((d, i) => {
           const isToday = props.isThisWeek && i === props.days.length - 1;
           const on = props.selectedDay === i;
+          const group = props.shared?.days[i] ?? null;
           return (
             <Pressable
               key={d.date}
@@ -231,19 +294,27 @@ function HabitLine(props: {
               style={styles.dotHit}
               accessibilityRole="button"
               accessibilityState={{ selected: on }}
-              accessibilityLabel={`${displayName(routine)}, ${longDay(d.date)}: ${minutesText(d.seconds)}, ${sessionsText(d.sessions.length)}`}
+              accessibilityLabel={
+                group
+                  ? `${displayName(routine)}, ${longDay(d.date)}: ${group.doneCount} of ${group.people.length} people done`
+                  : `${displayName(routine)}, ${longDay(d.date)}: ${minutesText(d.seconds)}, ${sessionsText(d.sessions.length)}`
+              }
             >
               <View style={[styles.dotRing, on && { borderColor: colors.text }]}>
-                <View
-                  style={[
-                    styles.dot,
-                    d.done
-                      ? { backgroundColor: colors.text, borderColor: colors.text }
-                      : d.seconds > 0
-                        ? { borderColor: colors.text, borderWidth: 1.5 }
-                        : { borderColor: isToday ? colors.muted : colors.border },
-                  ]}
-                />
+                {group ? (
+                  <GroupDot day={group} isToday={isToday} />
+                ) : (
+                  <View
+                    style={[
+                      styles.dot,
+                      d.done
+                        ? { backgroundColor: colors.text, borderColor: colors.text }
+                        : d.seconds > 0
+                          ? { borderColor: colors.text, borderWidth: 1.5 }
+                          : { borderColor: isToday ? colors.muted : colors.border },
+                    ]}
+                  />
+                )}
               </View>
             </Pressable>
           );
@@ -253,15 +324,58 @@ function HabitLine(props: {
   );
 }
 
+/**
+ * A shared day: fills from the bottom, one equal part per person who did
+ * their 2 minutes, and is a full white dot once everyone has.
+ */
+function GroupDot({ day, isToday }: { day: GoalDay; isToday: boolean }) {
+  const n = day.people.length;
+  if (day.allDone) return <View style={[styles.dot, { backgroundColor: colors.text, borderColor: colors.text }]} />;
+  const some = day.doneCount > 0 || day.people.some((p) => p.seconds > 0);
+  return (
+    <View style={[styles.dot, styles.groupDot, { borderColor: some ? colors.text : isToday ? colors.muted : colors.border }]}>
+      {day.doneCount > 0 ? <View style={[styles.fill, { height: `${(100 * day.doneCount) / n}%` }]} /> : null}
+    </View>
+  );
+}
+
 /** The tapped day: minutes, sessions, and when they happened. */
-function DayDetail({ routine, day, isToday }: { routine: Routine; day: WeekDay; isToday: boolean }) {
+function DayDetail({ routine, day, group, isToday }: { routine: Routine; day: WeekDay; group: GoalDay | null; isToday: boolean }) {
   const minutes = Math.round(day.seconds / 60);
   return (
     <View style={styles.detail}>
-      <Text style={styles.detailTitle} numberOfLines={1}>
-        {displayName(routine)} · {isToday ? 'Today' : longDay(day.date)}
-      </Text>
-      <View style={styles.detailNumbers}>
+      <View style={styles.detailHead}>
+        <Text style={styles.detailTitle} numberOfLines={1}>
+          {displayName(routine)} · {isToday ? 'Today' : longDay(day.date)}
+        </Text>
+        {group ? (
+          <Text style={styles.detailTitle}>{group.allDone ? 'Everyone' : `${group.doneCount} of ${group.people.length}`}</Text>
+        ) : null}
+      </View>
+      {group ? (
+        <View style={styles.people}>
+          {group.people.map((p) => (
+            <View
+              key={p.uid}
+              style={styles.person}
+              accessible
+              accessibilityLabel={`${p.name}: ${p.done ? 'done' : 'not yet'}, ${minutesText(p.seconds)}`}
+            >
+              <View
+                style={[
+                  styles.personMark,
+                  p.done
+                    ? { backgroundColor: colors.text, borderColor: colors.text }
+                    : { borderColor: p.seconds > 0 ? colors.text : colors.border2 },
+                ]}
+              />
+              <Text style={[styles.personName, !p.done && { color: colors.muted }]} numberOfLines={1}>{p.name}</Text>
+              <Text style={styles.personMin}>{p.seconds > 0 ? minutesText(p.seconds) : '–'}</Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
+      {group ? null : <View style={styles.detailNumbers}>
         <View>
           <Text style={styles.mid}>{minutes}</Text>
           <Text style={styles.small}>{minutes === 1 ? 'minute' : 'minutes'}</Text>
@@ -270,7 +384,7 @@ function DayDetail({ routine, day, isToday }: { routine: Routine; day: WeekDay; 
           <Text style={styles.mid}>{day.sessions.length}</Text>
           <Text style={styles.small}>{day.sessions.length === 1 ? 'session' : 'sessions'}</Text>
         </View>
-      </View>
+      </View>}
 
       {day.sessions.length ? (
         <DayStrip key={day.date} day={day} />
@@ -410,9 +524,18 @@ const styles = StyleSheet.create({
   dotHit: { width: 40, height: 40, alignItems: 'center', justifyContent: 'center' },
   dotRing: { width: DOT + 10, height: DOT + 10, borderRadius: (DOT + 10) / 2, borderWidth: 1, borderColor: 'transparent', alignItems: 'center', justifyContent: 'center' },
   dot: { width: DOT, height: DOT, borderRadius: DOT / 2, borderWidth: 1 },
+  groupDot: { overflow: 'hidden', justifyContent: 'flex-end' },
+  fill: { width: '100%', backgroundColor: colors.text },
   weekday: { width: 40, textAlign: 'center', color: colors.faint, fontSize: 11 },
   detail: { borderTopWidth: 1, borderTopColor: colors.line, paddingTop: 20, gap: 12 },
-  detailTitle: { color: colors.muted, fontSize: 13 },
+  detailHead: { flexDirection: 'row', justifyContent: 'space-between', gap: 12 },
+  detailTitle: { color: colors.muted, fontSize: 13, flexShrink: 1 },
+  // Two people a line: four people take two lines, about the height of the solo numbers.
+  people: { flexDirection: 'row', flexWrap: 'wrap', rowGap: 10 },
+  person: { width: '50%', flexDirection: 'row', alignItems: 'center', gap: 8, paddingRight: 12 },
+  personMark: { width: 10, height: 10, borderRadius: 5, borderWidth: 1 },
+  personName: { color: colors.text, fontSize: 15, flexShrink: 1 },
+  personMin: { color: colors.muted, fontSize: 12, marginLeft: 'auto', fontVariant: ['tabular-nums'] },
   detailNumbers: { flexDirection: 'row', gap: 32 },
   mid: { color: colors.text, fontSize: 34, fontWeight: '300', lineHeight: 40, fontVariant: ['tabular-nums'] },
   small: { color: colors.muted, fontSize: 12 },
@@ -428,7 +551,8 @@ const styles = StyleSheet.create({
   axisText: { color: colors.faint, fontSize: 11 },
   empty: { color: colors.faint, fontSize: 13 },
   sync: { color: colors.faint, fontSize: 12, textAlign: 'center' },
-  cube: { alignSelf: 'center', minHeight: 44, justifyContent: 'center', paddingHorizontal: 16 },
+  footer: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', paddingHorizontal: 24 },
+  cube: { minHeight: 44, justifyContent: 'center', paddingHorizontal: 12, flexShrink: 1 },
   cubeText: { color: colors.faint, fontSize: 11, letterSpacing: 1 },
   back: { alignSelf: 'center', minHeight: 44, minWidth: 120, alignItems: 'center', justifyContent: 'center', marginBottom: 12 },
 });

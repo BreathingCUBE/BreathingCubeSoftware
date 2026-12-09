@@ -1,10 +1,11 @@
 /**
  * Firebase for the phone: same project as the web app (the-cube-7885).
  *
- * No login screen: the app signs in with Firebase Anonymous Auth (enable it
+ * No login needed: the app signs in with Firebase Anonymous Auth (enable it
  * in Firebase console > Authentication > Sign-in method). The anonymous
  * account is persisted on the phone, so it survives app restarts; which
- * profile it may use is decided by pairing a cube (see repo.ts).
+ * profile it may use is decided by pairing a cube (see repo.ts). Accounts
+ * (email, Google, phone) are optional: see account.ts.
  *
  * The web config below is the public client config already used by
  * src/server/templates/login.html; it is not a secret.
@@ -22,7 +23,7 @@ const firebaseConfig = {
   projectId: 'the-cube-7885',
   storageBucket: 'the-cube-7885.firebasestorage.app',
   messagingSenderId: '492034233693',
-  appId: '1:492034233693:web:83daaf2dfe83de6030c4b4',
+  appId: '1:492034233693:web:5fd8a0fcf288372230c4b4',
 };
 
 export const app = getApps().length ? getApp() : initializeApp(firebaseConfig);

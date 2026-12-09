@@ -97,6 +97,8 @@ export interface Routine {
   /** Stopwatch: a steady light instead of the breathing pattern. */
   stillLight: boolean;
   createdAt: string; // ISO, used for ordering
+  /** Shared with up to 3 others (goals/{goalId} in Firestore); missing = just yours. */
+  goalId?: string;
 }
 
 /** Shape stored in Firestore (snake_case like the rest of the database). */
@@ -111,6 +113,8 @@ export interface RoutineDoc {
   color_every?: number; // seconds
   still_light?: boolean;
   created_at: string;
+  /** null after leaving a shared goal (a merged save would otherwise keep the old id). */
+  goal_id?: string | null;
 }
 
 export function clampInt(value: number, min: number, max: number): number {
@@ -132,6 +136,7 @@ export function normalizeRoutine(r: Routine): Routine {
     mode: r.mode === 'stopwatch' ? 'stopwatch' : 'timer',
     colorEveryMinutes: COLOR_EVERY_CHOICES.includes(r.colorEveryMinutes) ? r.colorEveryMinutes : DEFAULT_COLOR_EVERY_MINUTES,
     stillLight: r.stillLight === true,
+    goalId: typeof r.goalId === 'string' && r.goalId ? r.goalId : undefined,
   };
 }
 
@@ -161,6 +166,7 @@ export function toDoc(r: Routine): RoutineDoc {
     color_every: n.colorEveryMinutes * 60,
     still_light: n.stillLight,
     created_at: n.createdAt,
+    goal_id: n.goalId ?? null,
   };
 }
 
@@ -178,6 +184,7 @@ export function fromDoc(id: string, d: Partial<RoutineDoc>): Routine {
     colorEveryMinutes: d.color_every === undefined ? DEFAULT_COLOR_EVERY_MINUTES : (Number(d.color_every) || 0) / 60,
     stillLight: d.still_light === true,
     createdAt: typeof d.created_at === 'string' ? d.created_at : '',
+    goalId: typeof d.goal_id === 'string' ? d.goal_id : undefined,
   });
 }
 
