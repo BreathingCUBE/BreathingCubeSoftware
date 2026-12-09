@@ -118,7 +118,7 @@ class CubeWebBle extends CubeLinkBase {
 
   async pair(deviceId: string): Promise<CubeStatus> {
     await this.use(deviceId);
-    if (this.state !== 'connected') throw new Error('Could not connect. Keep the cube plugged in and close by.');
+    if (this.state !== 'connected') throw new Error("Could not connect. The cube talks to one phone or tab at a time: close other tabs or apps using it (or turn that phone's Bluetooth off), then try again. Also keep it plugged in and close by.");
     const status = await this.readStatus();
     if (!status?.id) throw new Error('This cube did not report an ID. Update its firmware.');
     return status;
