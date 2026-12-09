@@ -9,12 +9,12 @@ import { router, useLocalSearchParams } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { GOAL_MAX_PEOPLE, GOAL_NAME_MAX, parseInvite } from '@/lib/goals';
+import { GOAL_MAX_PEOPLE, parseInvite } from '@/lib/goals';
 import * as repo from '@/lib/repo';
 import { fromDoc, routineSubtitle } from '@/lib/routines';
 import { useCube } from '@/state/CubeContext';
 import { useGoals } from '@/state/GoalsContext';
-import { colors, type } from '@/theme';
+import { colors } from '@/theme';
 
 export default function JoinScreen() {
   const params = useLocalSearchParams<{ g?: string }>();
@@ -24,9 +24,8 @@ export default function JoinScreen() {
   const [pasted, setPasted] = useState('');
   // undefined: loading; null: no such goal.
   const [goal, setGoal] = useState<repo.GoalInfo | null | undefined>(undefined);
-  // null until typed: shows the name you used last time.
-  const [typed, setTyped] = useState<string | null>(null);
-  const name = typed ?? goals.savedName;
+  // The others see your account's name; joining needs an account.
+  const accountName = cube.account?.name ?? null;
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
@@ -53,11 +52,11 @@ export default function JoinScreen() {
   };
 
   const join = async () => {
-    if (!goalId) return;
+    if (!goalId || !accountName) return;
     setBusy(true);
     setProblem(null);
     try {
-      const routineId = await goals.joinGoal(goalId, name);
+      const routineId = await goals.joinGoal(goalId, accountName);
       router.replace({ pathname: '/', params: { r: routineId } });
     } catch (e) {
       setProblem((e as Error).message);
@@ -152,30 +151,27 @@ export default function JoinScreen() {
         </>
       ) : (
         <>
-          <View style={{ gap: 8 }}>
-            <Text style={type.label} nativeID="joinNameLabel">Your name</Text>
-            <TextInput
-              value={name}
-              onChangeText={setTyped}
-              onSubmitEditing={() => name.trim() && ready && join()}
-              placeholder="Shown to the others"
-              placeholderTextColor={colors.faint}
-              maxLength={GOAL_NAME_MAX}
-              returnKeyType="done"
-              accessibilityLabelledBy="joinNameLabel"
-              accessibilityLabel="Your name"
-              style={styles.input}
-            />
-          </View>
           {problem ? <Text style={styles.problem}>{problem}</Text> : null}
-          <Pressable
-            onPress={join}
-            disabled={busy || !ready || !name.trim()}
-            style={[styles.primary, (busy || !ready || !name.trim()) && styles.disabled]}
-            accessibilityRole="button"
-          >
-            {busy ? <ActivityIndicator color="#000000" /> : <Text style={styles.primaryText}>Join</Text>}
-          </Pressable>
+          {accountName ? (
+            <>
+              <Text style={styles.body}>The others will see you as {accountName}.</Text>
+              <Pressable
+                onPress={join}
+                disabled={busy || !ready}
+                style={[styles.primary, (busy || !ready) && styles.disabled]}
+                accessibilityRole="button"
+              >
+                {busy ? <ActivityIndicator color="#000000" /> : <Text style={styles.primaryText}>Join</Text>}
+              </Pressable>
+            </>
+          ) : (
+            <>
+              <Text style={styles.body}>Sign in first, so the others know who you are.</Text>
+              <Pressable onPress={() => router.push('/account')} style={styles.primary} accessibilityRole="button">
+                <Text style={styles.primaryText}>Sign in</Text>
+              </Pressable>
+            </>
+          )}
         </>
       )}
     </ScrollView>

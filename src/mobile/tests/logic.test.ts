@@ -535,3 +535,14 @@ test('phone sign-in numbers are cleaned to the international form Firebase wants
   assert.equal(normalizePhone('+1 555'), null, 'too short');
   assert.equal(normalizePhone('+1 604 555 0123 ext 4'), null);
 });
+
+test('shared goals use the account name, never the email itself', async () => {
+  const { accountGoalName } = await import('../src/lib/goals.ts');
+  assert.equal(accountGoalName('Parry Zhuo', 'p@example.com'), 'Parry Zhuo', 'Google name first');
+  assert.equal(accountGoalName(null, 'parry.zhuo@example.com'), 'Parry Zhuo');
+  assert.equal(accountGoalName('  ', 'sam_lee99@example.com'), 'Sam Lee');
+  assert.equal(accountGoalName(null, 'JO@example.com'), 'Jo');
+  assert.equal(accountGoalName(null, '12345@example.com'), null, 'nothing usable: ask');
+  assert.equal(accountGoalName(null, null), null);
+  assert.ok(accountGoalName('A really very long display name here', null)!.length <= 20);
+});

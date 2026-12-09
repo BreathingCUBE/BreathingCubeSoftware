@@ -26,16 +26,20 @@ import {
 import { Platform } from 'react-native';
 
 import { auth, ensureSignedIn } from './firebase';
+import { accountGoalName } from './goals';
 
 export interface Account {
   uid: string;
   /** What the account is known by (email or phone number); null: anonymous (no account). */
   signedInAs: string | null;
+  /** The name shown in shared goals; null when there is no account (sharing needs one). */
+  name: string | null;
 }
 
 export const accountOf = (user: User): Account => ({
   uid: user.uid,
   signedInAs: user.isAnonymous ? null : user.email ?? user.phoneNumber ?? 'your account',
+  name: user.isAnonymous ? null : accountGoalName(user.displayName, user.email) ?? 'Friend',
 });
 
 /** Google and phone sign-in need a browser (pop-up window, reCAPTCHA). */

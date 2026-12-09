@@ -22,6 +22,25 @@ import { dayKey, habitRows, HABIT_DONE_SECONDS, streakOf, type SessionDoc } from
 /** Four people: each one is a quarter of a day's dot, and everyone finishing stays likely enough. */
 export const GOAL_MAX_PEOPLE = 4;
 export const GOAL_NAME_MAX = 20;
+
+/**
+ * The name the others in a shared goal see, from the signed-in account:
+ * its display name (Google gives one), else made from the email's first
+ * part ("parry.zhuo@…" -> "Parry Zhuo"). The email itself is never shown.
+ * null: no account, or nothing usable (then the app asks).
+ */
+export function accountGoalName(displayName: string | null | undefined, email: string | null | undefined): string | null {
+  const shown = displayName?.trim();
+  if (shown) return shown.slice(0, GOAL_NAME_MAX).trim();
+  const local = email?.split('@')[0] ?? '';
+  const words = local
+    .split(/[._+-]+/)
+    .map((w) => w.replace(/\d+/g, ''))
+    .filter(Boolean)
+    .map((w) => w[0].toUpperCase() + w.slice(1).toLowerCase());
+  const name = words.join(' ').slice(0, GOAL_NAME_MAX).trim();
+  return name || null;
+}
 /** Where invite links open (the web app on Firebase Hosting). */
 export const WEB_BASE = 'https://the-cube-7885.web.app';
 

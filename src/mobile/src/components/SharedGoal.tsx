@@ -1,28 +1,30 @@
 /**
- * "Shared goal" on the edit page. Off: turn it on, give the name the others
- * will see, and an invite link is made and sent. On: who is in it, a button
+ * "Shared goal" on the edit page. Off: turn it on and an invite link is made
+ * and sent; the others see your account's name, so it needs an account
+ * (without one it asks you to sign in). On: who is in it, a button
  * to send the link again (until 4 people are in), and turning it off leaves.
  */
 
 import { useState } from 'react';
-import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
+import { router } from 'expo-router';
+import { Pressable, StyleSheet, Text, View } from 'react-native';
 
 import { Check } from '@/components/icons';
 import { confirmAction } from '@/lib/dialog';
-import { GOAL_MAX_PEOPLE, GOAL_NAME_MAX, inviteLink, namesText, orderMembers } from '@/lib/goals';
+import { GOAL_MAX_PEOPLE, inviteLink, namesText, orderMembers } from '@/lib/goals';
 import { displayName, type Routine } from '@/lib/routines';
 import { shareLink } from '@/lib/share';
+import { useCube } from '@/state/CubeContext';
 import { useGoals } from '@/state/GoalsContext';
-import { colors, type } from '@/theme';
+import { colors } from '@/theme';
 
 export function SharedGoal({ routine, pad }: { routine: Routine; pad: number }) {
   const goals = useGoals();
   const goal = routine.goalId ? goals.goals.get(routine.goalId) : undefined;
   const shared = !!routine.goalId;
   const [asking, setAsking] = useState(false);
-  // null until typed: shows the name you used last time.
-  const [typed, setTyped] = useState<string | null>(null);
-  const name = typed ?? goals.savedName;
+  // The others see your account's name; no account, no sharing.
+  const accountName = useCube().account?.name ?? null;
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
 
@@ -32,10 +34,11 @@ export function SharedGoal({ routine, pad }: { routine: Routine; pad: number }) 
   };
 
   const create = async () => {
+    if (!accountName) return;
     setBusy(true);
     setNote('');
     try {
-      const goalId = await goals.createGoal(routine.id, name);
+      const goalId = await goals.createGoal(routine.id, accountName);
       setAsking(false);
       await invite(goalId);
     } catch (e) {
@@ -65,6 +68,7 @@ export function SharedGoal({ routine, pad }: { routine: Routine; pad: number }) 
   const toggle = () => {
     if (busy) return;
     if (shared) leave();
+    else if (accountName) create();
     else {
       setAsking((a) => !a);
       setNote('');
@@ -73,7 +77,7 @@ export function SharedGoal({ routine, pad }: { routine: Routine; pad: number }) 
 
   const people = goal && goals.myUid ? orderMembers(goal.members, goals.myUid) : [];
   const help = !shared
-    ? 'Do it with up to 3 others. A day counts once everyone has done 2 minutes.'
+    ? `Do it with up to 3 others. A day counts once everyone has done 2 minutes.${accountName ? ` They see you as ${accountName}.` : ''}`
     : !goal
       ? 'Loading…'
       : goal.gone
@@ -101,29 +105,17 @@ export function SharedGoal({ routine, pad }: { routine: Routine; pad: number }) 
 
       {asking && !shared ? (
         <View style={[styles.more, { paddingBottom: pad }]}>
-          <View style={{ gap: 6 }}>
-            <Text style={type.label} nativeID="goalNameLabel">Your name</Text>
-            <TextInput
-              value={name}
-              onChangeText={setTyped}
-              onSubmitEditing={() => name.trim() && create()}
-              placeholder="Shown to the others"
-              placeholderTextColor={colors.faint}
-              maxLength={GOAL_NAME_MAX}
-              returnKeyType="done"
-              accessibilityLabelledBy="goalNameLabel"
-              accessibilityLabel="Your name"
-              style={styles.input}
-            />
-          </View>
+          <Text style={styles.help}>Sign in first, so the others know who you are.</Text>
           <View style={styles.buttons}>
             <Pressable
-              onPress={create}
-              disabled={busy || !name.trim()}
-              style={[styles.pill, styles.pillOn, (busy || !name.trim()) && styles.disabled]}
+              onPress={() => {
+                setAsking(false);
+                router.push('/account');
+              }}
+              style={[styles.pill, styles.pillOn]}
               accessibilityRole="button"
             >
-              {busy ? <ActivityIndicator color="#000000" /> : <Text style={styles.pillOnText}>Share</Text>}
+              <Text style={styles.pillOnText}>Sign in</Text>
             </Pressable>
             <Pressable onPress={() => setAsking(false)} style={styles.pill} accessibilityRole="button">
               <Text style={styles.pillText}>Cancel</Text>
