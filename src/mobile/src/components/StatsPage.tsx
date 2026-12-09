@@ -49,13 +49,10 @@ export interface StatsProps {
   lastSeenAt: number | null;
   /** null: no cube paired (using the app on the phone). */
   cubeName: string | null;
-  /** What the account is known by (email or phone); null: no account (anonymous). */
-  accountName: string | null;
   visible: boolean;
   onBack: () => void;
   onForget: () => void;
   onPair: () => void;
-  onAccount: () => void;
   /** Shared goals by id, and this profile's uid in them. */
   goals: Map<string, GoalView>;
   myUid: string | null;
@@ -239,15 +236,6 @@ export function StatsPage(props: StatsProps) {
             <Text style={styles.cubeText}>Pair a cube</Text>
           </Pressable>
         )}
-        <Text style={styles.cubeText} accessibilityElementsHidden importantForAccessibility="no">·</Text>
-        <Pressable
-          onPress={props.onAccount}
-          style={styles.cube}
-          accessibilityRole="button"
-          accessibilityLabel={props.accountName ? `Account: ${props.accountName}` : 'Account (optional)'}
-        >
-          <Text style={styles.cubeText} numberOfLines={1}>{props.accountName ?? 'Account'}</Text>
-        </Pressable>
       </View>
 
       <Pressable onPress={props.onBack} style={styles.back} accessibilityRole="button" accessibilityLabel="Back to routines">

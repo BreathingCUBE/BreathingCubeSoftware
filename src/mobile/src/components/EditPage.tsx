@@ -6,6 +6,7 @@
  * other modes can't be picked while this routine is on the cube.
  */
 
+import { router } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View, type ScrollViewInstance } from 'react-native';
 
@@ -16,6 +17,7 @@ import { SharedGoal } from '@/components/SharedGoal';
 import { CUBE_SLOTS } from '@/lib/cubeModes';
 import { confirmAction } from '@/lib/dialog';
 import { PALETTE, PALETTE_NAMES, TASK_NAME_MAX, displayColor, normalizeColor } from '@/lib/protocol';
+import { useCube } from '@/state/CubeContext';
 import {
   COLOR_EVERY_CHOICES, MAX_GOAL_MINUTES, MIN_GOAL_MINUTES, PATTERNS, PATTERN_ORDER, displayName, showsStillLight,
   type BreathPattern, type Routine, type RoutineMode,
@@ -148,8 +150,6 @@ export function EditPage(props: EditProps) {
             </Pressable>
           ) : null}
 
-          <SharedGoal key={routine.id} routine={routine} pad={pad} />
-
           <Section pad={pad} label="Light colour">
             <View style={styles.swatches}>
               {PALETTE.map((c, i) => {
@@ -247,6 +247,9 @@ export function EditPage(props: EditProps) {
           </Pressable>
           </>
           )}
+
+          <SharedGoal key={routine.id} routine={routine} pad={pad} />
+          <AccountRow pad={pad} />
 
           <View style={{ flex: 1 }} />
           <Pressable
@@ -524,6 +527,29 @@ function MinutesInput({ label, value, min, max, onChange }: {
       />
       <Text style={styles.stepUnit}>min</Text>
     </View>
+  );
+}
+
+/** Optional account (for the whole app, not this routine): who you are signed in as, or why to make one. */
+function AccountRow({ pad }: { pad: number }) {
+  const name = useCube().account?.signedInAs ?? null;
+  return (
+    <Pressable
+      onPress={() => router.push('/account')}
+      style={[styles.section, styles.check, { paddingVertical: pad - 4 }]}
+      accessibilityRole="button"
+      accessibilityLabel={name ? `Account: ${name}` : 'Account (optional)'}
+    >
+      <View style={{ flex: 1, gap: 4 }}>
+        <Text style={styles.rowText}>Account</Text>
+        <Text style={styles.help} numberOfLines={2}>
+          {name ? `Signed in as ${name}` : 'Optional. Keeps your routines and history when you change phone or browser.'}
+        </Text>
+      </View>
+      <View style={{ transform: [{ rotate: '-90deg' }] }}>
+        <Chevron direction="down" />
+      </View>
+    </Pressable>
   );
 }
 

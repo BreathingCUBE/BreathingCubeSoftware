@@ -253,12 +253,10 @@ function Pages() {
                 link={cube.link}
                 lastSeenAt={cube.lastSeenAt}
                 cubeName={cube.paired?.name ?? null}
-                accountName={cube.account?.signedInAs ?? null}
                 visible={page === STATS}
                 onBack={() => goTo(HOME)}
                 onForget={() => cube.forget()}
                 onPair={() => router.push('/pair')}
-                onAccount={() => router.push('/account')}
                 goals={goals.goals}
                 myUid={goals.myUid}
               />
