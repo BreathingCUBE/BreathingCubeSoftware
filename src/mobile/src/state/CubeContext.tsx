@@ -26,7 +26,7 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import type { ConfirmationResult, User } from 'firebase/auth';
 
 import {
-  accountOf, confirmPhoneCode, continueWithGoogle, createAccount as createFirebaseAccount, signInToAccount,
+  accountOf, confirmPhoneCode, continueWithGoogle, createAccount as createFirebaseAccount, setAccountName, signInToAccount,
   signOutOfAccount, type Account,
 } from '@/lib/account';
 import { cubeBle, type FoundCube, type LinkState } from '@/lib/ble';
@@ -98,8 +98,10 @@ interface CubeContextValue {
   account: Account | null;
   /** Start using the app with no cube (sessions on the phone's screen). */
   startWithoutCube: () => Promise<void>;
-  /** Make an account from this phone's anonymous user (keeps everything). */
-  createAccount: (email: string, password: string) => Promise<void>;
+  /** Make an account from this phone's anonymous user (keeps everything). `name`: first and last. */
+  createAccount: (email: string, password: string, name: string) => Promise<void>;
+  /** Change the account's name (shown in shared goals). */
+  setName: (name: string) => Promise<void>;
   /** Switch to an existing account. */
   signIn: (email: string, password: string) => Promise<void>;
   /** Google (browser pop-up): makes or signs in to the account. */
@@ -568,9 +570,10 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
   }, [switchToPhoneProfile]);
 
   const createAccount = useCallback(
-    async (email: string, password: string) => adoptUser(await createFirebaseAccount(email, password)),
+    async (email: string, password: string, name: string) => adoptUser(await createFirebaseAccount(email, password, name)),
     [adoptUser],
   );
+  const setName = useCallback(async (name: string) => setAccount(accountOf(await setAccountName(name))), []);
   const signIn = useCallback(
     async (email: string, password: string) => adoptUser(await signInToAccount(email, password)),
     [adoptUser],
@@ -787,12 +790,12 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
     () => ({
       ready, error, paired, profileUid, account, link, status, lastSeenAt, routines, routinesLoaded, sessions, sessionsLoaded,
       cubeModes, cubeHasModes: typeof status?.mv === 'number',
-      pair, forget, reconnect, startWithoutCube, createAccount, signIn, signInWithGoogle, confirmPhone, signOut,
+      pair, forget, reconnect, startWithoutCube, createAccount, setName, signIn, signInWithGoogle, confirmPhone, signOut,
       savePhoneSession, createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube,
       reloadSessions, clearError,
     }),
     [ready, error, paired, profileUid, account, link, status, lastSeenAt, routines, routinesLoaded, sessions, sessionsLoaded,
-      cubeModes, pair, forget, reconnect, startWithoutCube, createAccount, signIn, signInWithGoogle, confirmPhone,
+      cubeModes, pair, forget, reconnect, startWithoutCube, createAccount, setName, signIn, signInWithGoogle, confirmPhone,
       signOut, savePhoneSession,
       createRoutine, updateRoutine, deleteRoutine, sendRoutine, putOnCube, takeOffCube, reloadSessions, clearError],
   );

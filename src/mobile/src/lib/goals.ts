@@ -21,7 +21,13 @@ import { dayKey, habitRows, HABIT_DONE_SECONDS, streakOf, type SessionDoc } from
 
 /** Four people: each one is a quarter of a day's dot, and everyone finishing stays likely enough. */
 export const GOAL_MAX_PEOPLE = 4;
-export const GOAL_NAME_MAX = 20;
+/** Room for a first and last name. */
+export const GOAL_NAME_MAX = 40;
+
+/** " Parry ", "Zhuo" -> "Parry Zhuo": the name typed when making an account, kept as typed. */
+export function fullName(first: string, last: string): string {
+  return [first, last].map((w) => w.trim().replace(/\s+/g, ' ')).filter(Boolean).join(' ').slice(0, GOAL_NAME_MAX);
+}
 
 /**
  * The name the others in a shared goal see, from the signed-in account:

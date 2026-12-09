@@ -13,6 +13,7 @@ import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, TextInput, 
 
 import { accountErrorText, canUseGoogle, canUsePhone, sendPasswordReset, sendPhoneCode } from '@/lib/account';
 import { confirmAction } from '@/lib/dialog';
+import { fullName } from '@/lib/goals';
 import { normalizePhone } from '@/lib/phone';
 import { useCube } from '@/state/CubeContext';
 import { colors, type } from '@/theme';
@@ -29,13 +30,37 @@ export default function AccountScreen() {
   const params = useLocalSearchParams<{ mode?: string }>();
   const cube = useCube();
   const name = cube.account?.signedInAs ?? null;
-  return name ? <SignedIn name={name} /> : <SignInForm first={params.mode === 'create' ? 'create' : params.mode === 'signin' ? 'signin' : null} />;
+  return name ? <SignedIn signedInAs={name} /> : <SignInForm first={params.mode === 'create' ? 'create' : params.mode === 'signin' ? 'signin' : null} />;
 }
 
-function SignedIn({ name }: { name: string }) {
+function SignedIn({ signedInAs }: { signedInAs: string }) {
   const cube = useCube();
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
+  // Changing your name: null when not open.
+  const [editing, setEditing] = useState<{ first: string; last: string } | null>(null);
+
+  const startEditing = () => {
+    const [first = '', ...rest] = (cube.account?.name ?? '').split(' ');
+    setEditing({ first, last: rest.join(' ') });
+    setProblem(null);
+  };
+
+  const saveName = async () => {
+    if (!editing) return;
+    const name = fullName(editing.first, editing.last);
+    if (!name) return;
+    setBusy(true);
+    setProblem(null);
+    try {
+      await cube.setName(name);
+      setEditing(null);
+    } catch (e) {
+      setProblem(accountErrorText(e) || null);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const signOut = () =>
     confirmAction(
@@ -62,8 +87,33 @@ function SignedIn({ name }: { name: string }) {
     <ScrollView style={styles.screen} contentContainerStyle={styles.content}>
       <View style={{ gap: 6 }}>
         <Text style={type.label}>Signed in as</Text>
-        <Text style={styles.title} numberOfLines={1}>{name}</Text>
+        <Text style={styles.title} numberOfLines={1}>{signedInAs}</Text>
       </View>
+
+      {editing ? (
+        <View style={styles.box}>
+          <NameFields first={editing.first} last={editing.last} onChange={(first, last) => setEditing({ first, last })} onSubmit={saveName} />
+          <Pressable
+            onPress={saveName}
+            disabled={busy || !editing.first.trim()}
+            style={[styles.primary, (busy || !editing.first.trim()) && styles.disabled]}
+            accessibilityRole="button"
+          >
+            {busy ? <ActivityIndicator color="#000000" /> : <Text style={styles.primaryText}>Save</Text>}
+          </Pressable>
+          <Pressable onPress={() => setEditing(null)} style={styles.secondary} accessibilityRole="button">
+            <Text style={styles.secondaryText}>Cancel</Text>
+          </Pressable>
+        </View>
+      ) : (
+        <View style={{ gap: 6 }}>
+          <Text style={type.label}>Name</Text>
+          <Text style={styles.body}>{cube.account?.name ?? 'Not set'} · shown to the others in shared goals</Text>
+          <Pressable onPress={startEditing} style={[styles.secondary, { alignSelf: 'flex-start', paddingHorizontal: 0 }]} accessibilityRole="button">
+            <Text style={styles.secondaryText}>Change name</Text>
+          </Pressable>
+        </View>
+      )}
       <Text style={styles.body}>
         {cube.paired
           ? `Linked to ${cube.paired.name}. Sign in on another phone or browser to see your routines and history there.`
@@ -246,12 +296,14 @@ function EmailForm({ first }: { first: Mode | null }) {
   // Someone already using the app most likely wants to keep it: create.
   // On the welcome page they are coming back: sign in.
   const [mode, setMode] = useState<Mode>(first ?? (cube.profileUid ? 'create' : 'signin'));
+  const [firstName, setFirstName] = useState('');
+  const [lastName, setLastName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
-  const ready = email.trim().length > 3 && password.length > 0;
+  const ready = email.trim().length > 3 && password.length > 0 && (mode === 'signin' || (firstName.trim() !== '' && lastName.trim() !== ''));
 
   const submit = async () => {
     if (!ready || busy) return;
@@ -259,7 +311,7 @@ function EmailForm({ first }: { first: Mode | null }) {
     setProblem(null);
     setNote(null);
     try {
-      if (mode === 'create') await cube.createAccount(email, password);
+      if (mode === 'create') await cube.createAccount(email, password, fullName(firstName, lastName));
       else await cube.signIn(email, password);
       close();
     } catch (e) {
@@ -304,6 +356,16 @@ function EmailForm({ first }: { first: Mode | null }) {
       </View>
 
       <View style={{ gap: 18 }}>
+        {mode === 'create' ? (
+          <NameFields
+            first={firstName}
+            last={lastName}
+            onChange={(f, l) => {
+              setFirstName(f);
+              setLastName(l);
+            }}
+          />
+        ) : null}
         <View style={{ gap: 6 }}>
           <Text style={type.label} nativeID="emailLabel">Email</Text>
           <TextInput
@@ -362,6 +424,48 @@ function EmailForm({ first }: { first: Mode | null }) {
         </Pressable>
       ) : null}
     </>
+  );
+}
+
+/** First and last name, side by side: shown to the others in shared goals. */
+function NameFields({ first, last, onChange, onSubmit }: {
+  first: string;
+  last: string;
+  onChange: (first: string, last: string) => void;
+  onSubmit?: () => void;
+}) {
+  return (
+    <View style={{ flexDirection: 'row', gap: 16 }}>
+      <View style={{ flex: 1, gap: 6 }}>
+        <Text style={type.label} nativeID="firstLabel">First name</Text>
+        <TextInput
+          value={first}
+          onChangeText={(t) => onChange(t, last)}
+          autoComplete="given-name"
+          textContentType="givenName"
+          autoCapitalize="words"
+          returnKeyType="next"
+          accessibilityLabelledBy="firstLabel"
+          accessibilityLabel="First name"
+          style={styles.input}
+        />
+      </View>
+      <View style={{ flex: 1, gap: 6 }}>
+        <Text style={type.label} nativeID="lastLabel">Last name</Text>
+        <TextInput
+          value={last}
+          onChangeText={(t) => onChange(first, t)}
+          onSubmitEditing={onSubmit}
+          autoComplete="family-name"
+          textContentType="familyName"
+          autoCapitalize="words"
+          returnKeyType={onSubmit ? 'done' : 'next'}
+          accessibilityLabelledBy="lastLabel"
+          accessibilityLabel="Last name"
+          style={styles.input}
+        />
+      </View>
+    </View>
   );
 }
 

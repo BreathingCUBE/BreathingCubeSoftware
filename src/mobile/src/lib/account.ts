@@ -20,7 +20,7 @@
 
 import {
   EmailAuthProvider, GoogleAuthProvider, linkWithCredential, linkWithPhoneNumber, linkWithPopup, PhoneAuthProvider,
-  RecaptchaVerifier, sendPasswordResetEmail, signInWithCredential, signInWithEmailAndPassword, signInWithPhoneNumber,
+  RecaptchaVerifier, sendPasswordResetEmail, updateProfile, signInWithCredential, signInWithEmailAndPassword, signInWithPhoneNumber,
   signInWithPopup, signOut, type ConfirmationResult, type User,
 } from 'firebase/auth';
 import { Platform } from 'react-native';
@@ -93,10 +93,20 @@ export async function confirmPhoneCode(confirmation: ConfirmationResult, code: s
   }
 }
 
-export async function createAccount(email: string, password: string): Promise<User> {
+/** `name`: first and last name, shown to the others in shared goals. */
+export async function createAccount(email: string, password: string, name: string): Promise<User> {
   const user = auth.currentUser ?? (await ensureSignedIn());
   const result = await linkWithCredential(user, EmailAuthProvider.credential(email.trim(), password));
+  await updateProfile(result.user, { displayName: name.trim() });
   return result.user;
+}
+
+/** Change the signed-in account's name (shown in shared goals). */
+export async function setAccountName(name: string): Promise<User> {
+  const user = auth.currentUser;
+  if (!user || user.isAnonymous) throw new Error('Sign in first.');
+  await updateProfile(user, { displayName: name.trim() });
+  return user;
 }
 
 export async function signInToAccount(email: string, password: string): Promise<User> {

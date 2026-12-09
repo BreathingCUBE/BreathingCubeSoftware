@@ -129,6 +129,20 @@ export function GoalsProvider({ children }: { children: React.ReactNode }) {
     }
   }, [live, goals, myUid]);
 
+  // The account's name changed: show the new one in every goal you are in.
+  const accountName = cube.account?.name ?? null;
+  const renamed = useRef(new Set<string>());
+  useEffect(() => {
+    if (!myUid || !accountName) return;
+    for (const [id, goal] of goals) {
+      const me = goal.members.find((m) => m.uid === myUid);
+      const key = `${id}:${accountName}`;
+      if (!me || me.name === accountName || renamed.current.has(key)) continue;
+      renamed.current.add(key);
+      repo.saveGoalMemberName(id, myUid, accountName).catch(() => renamed.current.delete(key));
+    }
+  }, [goals, myUid, accountName]);
+
   useEffect(() => {
     const pending = timers.current;
     return () => pending.forEach((t) => clearTimeout(t));

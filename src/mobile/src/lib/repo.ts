@@ -220,6 +220,11 @@ export async function leaveGoal(goalId: string, profileUid: string): Promise<voi
 }
 
 /** This profile's seconds per day for the goal (replaces the whole map). */
+/** Your name in a goal, after the account's name changes. */
+export async function saveGoalMemberName(goalId: string, profileUid: string, name: string): Promise<void> {
+  await updateDoc(doc(db, 'goals', goalId, 'members', profileUid), { name: cleanName(name), updated_at: new Date().toISOString() });
+}
+
 export async function saveGoalDays(goalId: string, profileUid: string, days: Record<string, number>): Promise<void> {
   await updateDoc(doc(db, 'goals', goalId, 'members', profileUid), { days, updated_at: new Date().toISOString() });
 }
