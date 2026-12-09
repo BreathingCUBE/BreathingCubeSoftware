@@ -13,7 +13,7 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getApp, getApps, initializeApp } from 'firebase/app';
-import { getAuth, initializeAuth, onAuthStateChanged, signInAnonymously, type Auth, type User } from 'firebase/auth';
+import { getAuth, initializeAuth, signInAnonymously, type Auth, type User } from 'firebase/auth';
 import { getFirestore } from 'firebase/firestore';
 import { Platform } from 'react-native';
 
@@ -46,20 +46,21 @@ function createAuth(): Auth {
 export const auth = createAuth();
 export const db = getFirestore(app);
 
-/** Resolves with the (anonymous) signed-in user, signing in if needed. */
-export function ensureSignedIn(): Promise<User> {
-  return new Promise((resolve, reject) => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      if (user) {
-        unsubscribe();
-        resolve(user);
-      }
+let signingIn: Promise<User> | null = null;
+
+/**
+ * The signed-in user (an account, or anonymous), signing in anonymously only
+ * if there is nobody. Waits for Firebase to restore the user saved on this
+ * phone first: right after a page load currentUser is still null, and signing
+ * in then would replace a saved account with a new anonymous user.
+ */
+export async function ensureSignedIn(): Promise<User> {
+  await auth.authStateReady();
+  if (auth.currentUser) return auth.currentUser;
+  signingIn ??= signInAnonymously(auth)
+    .then((c) => c.user)
+    .finally(() => {
+      signingIn = null;
     });
-    if (!auth.currentUser) {
-      signInAnonymously(auth).catch((e) => {
-        unsubscribe();
-        reject(e);
-      });
-    }
-  });
+  return signingIn;
 }

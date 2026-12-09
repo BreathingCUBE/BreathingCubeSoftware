@@ -30,7 +30,9 @@ import {
   signOutOfAccount, type Account,
 } from '@/lib/account';
 import { cubeBle, type FoundCube, type LinkState } from '@/lib/ble';
-import { ensureSignedIn } from '@/lib/firebase';
+import { onAuthStateChanged } from 'firebase/auth';
+
+import { auth, ensureSignedIn } from '@/lib/firebase';
 import {
   applySyncStep, cubeSessionDoc, cubeSessionDocId, defaultModes, desiredSlots, emptyModes, mergeSessions,
   modeCommandBody, nextSyncStep, normalizeModes, placeOnCube, removeFromCube, slotOf,
@@ -196,7 +198,19 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
         setAccount(accountOf(user));
         const saved = await AsyncStorage.getItem(PAIRED_KEY);
         if (saved) {
-          if (!cancelled) setPaired(JSON.parse(saved) as PairedCube);
+          const cube = JSON.parse(saved) as PairedCube;
+          if (!cancelled) setPaired(cube);
+          // Make sure the user signed in now is linked to the cube (it may have
+          // changed since pairing), or every write is refused.
+          repo.linkCube(user.uid, cube.cubeId).then(
+            async (profileUid) => {
+              if (cancelled || profileUid === cube.profileUid) return;
+              const next = { ...cube, profileUid };
+              await AsyncStorage.setItem(PAIRED_KEY, JSON.stringify(next));
+              if (!cancelled) setPaired(next);
+            },
+            () => undefined, // Offline: the link from pairing usually still holds.
+          );
           return;
         }
         // No cube: the phone-only profile this user used last time, or the
@@ -552,9 +566,32 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
     accountRef.current = account;
   }, [account]);
 
+  // Sign-ins and sign-outs started here; the listener below leaves those to them.
+  const authFlows = useRef(0);
+  const authFlow = useCallback(async <T,>(run: () => Promise<T>): Promise<T> => {
+    authFlows.current += 1;
+    try {
+      return await run();
+    } finally {
+      authFlows.current -= 1;
+    }
+  }, []);
+
+  // Someone else changed who is signed in (another tab of the website signed
+  // in or out): show it, and keep the paired cube linked to the new user.
+  useEffect(() => {
+    if (!ready) return;
+    return onAuthStateChanged(auth, (user) => {
+      if (!user || authFlows.current > 0 || user.uid === accountRef.current?.uid) return;
+      setAnonUid(user.uid);
+      setAccount(accountOf(user));
+      const p = pairedRef.current;
+      if (p) repo.linkCube(user.uid, p.cubeId).catch(() => undefined);
+    });
+  }, [ready]);
+
   /** After any sign-in: the same user now with an account, or another user (an account made before). */
-  const adoptUser = useCallback(async (user: User) => {
-    const before = accountRef.current?.uid;
+  const adoptUser = useCallback(async (before: string | undefined, user: User) => {
     setAnonUid(user.uid);
     setAccount(accountOf(user));
     // Same user: the profile and a paired cube stay as they are.
@@ -569,22 +606,32 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
     await switchToPhoneProfile(user.uid);
   }, [switchToPhoneProfile]);
 
+  /** Run a sign-in and adopt the user it gives. */
+  const signInWith = useCallback(
+    (run: () => Promise<User>) =>
+      authFlow(async () => {
+        const before = accountRef.current?.uid;
+        await adoptUser(before, await run());
+      }),
+    [authFlow, adoptUser],
+  );
+
   const createAccount = useCallback(
-    async (email: string, password: string, name: string) => adoptUser(await createFirebaseAccount(email, password, name)),
-    [adoptUser],
+    (email: string, password: string, name: string) => signInWith(() => createFirebaseAccount(email, password, name)),
+    [signInWith],
   );
   const setName = useCallback(async (name: string) => setAccount(accountOf(await setAccountName(name))), []);
   const signIn = useCallback(
-    async (email: string, password: string) => adoptUser(await signInToAccount(email, password)),
-    [adoptUser],
+    (email: string, password: string) => signInWith(() => signInToAccount(email, password)),
+    [signInWith],
   );
-  const signInWithGoogle = useCallback(async () => adoptUser(await continueWithGoogle()), [adoptUser]);
+  const signInWithGoogle = useCallback(() => signInWith(continueWithGoogle), [signInWith]);
   const confirmPhone = useCallback(
-    async (confirmation: ConfirmationResult, code: string) => adoptUser(await confirmPhoneCode(confirmation, code)),
-    [adoptUser],
+    (confirmation: ConfirmationResult, code: string) => signInWith(() => confirmPhoneCode(confirmation, code)),
+    [signInWith],
   );
 
-  const signOut = useCallback(async () => {
+  const signOut = useCallback(() => authFlow(async () => {
     const user = await signOutOfAccount();
     setAnonUid(user.uid);
     setAccount(accountOf(user));
@@ -596,7 +643,7 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
     }
     await AsyncStorage.removeItem(PHONE_KEY);
     setPhoneProfile(null);
-  }, []);
+  }), [authFlow]);
 
   const savePhoneSession = useCallback(
     (routineId: string, seconds: number) => {
