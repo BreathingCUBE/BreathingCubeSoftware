@@ -41,7 +41,7 @@
 #include "cube_time.h"
 #include "device_settings.h"
 #include "event_log.h"
-#include "lp5814_led_driver.h"
+#include "cube_led.h"
 #include "lsm6dsl.h"
 #include "mode_select.h"
 #include "pomodoro_timer.h"
@@ -122,7 +122,7 @@ typedef struct {
 
     // ---- Hardware ----
     i2c_master_bus_handle_t i2c;
-    lp5814_t lp;
+    cube_led_t lp;
     lsm6dsl_t lsm6dsl;
     bool lsm6dsl_ok;
     battery_measurement_t battery;
@@ -173,13 +173,15 @@ typedef struct {
     int64_t next_color_ms;        // Stopwatch: session time of the next colour change (0 = none).
     bool two_min_marked;          // The session reached SESSION_LOG_MIN and gave its blink.
     int64_t restore_lights_at_ms; // After the 2-minute blink: put the session light back (0 = nothing to do).
-    bool led_manual;              // LP5814 is in manual mode (still light), not animating.
+    bool led_manual;              // The LED chip shows a steady glow (still light), not a breathing shape.
     bool led_off_pending;         // Session finished: power the LED chip down once the fade-out is over.
 
     // ---- Breathing cues ----
     bool breath_cue_scheduled;
     int64_t next_breath_cue_ms;
     bool breath_cue_inhale;
+    bool breath_sound_on;          // Play the inhale/exhale sounds at the cues.
+    int64_t breath_light_ms;       // When the breathing light last (re)started.
 
     // ---- Remote commands (BLE) ----
     QueueHandle_t remote_commands;
@@ -392,6 +394,22 @@ static void init_gpio(void)
     };
     ESP_ERROR_CHECK(gpio_config(&battery_enable));
     gpio_set_level(PIN_BATTERY_ENABLE, 1);
+
+#ifdef PIN_LED_ENABLE
+    // R4: the LED driver's EN pin. Held high through light sleep, so the
+    // breathing light keeps running while the ESP32 sleeps.
+    const gpio_config_t led_enable = {
+        .pin_bit_mask = 1ULL << PIN_LED_ENABLE,
+        .mode = GPIO_MODE_INPUT_OUTPUT,   // Input too, so the level can be read back.
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&led_enable));
+    gpio_set_level(PIN_LED_ENABLE, 1);
+    gpio_hold_en(PIN_LED_ENABLE);
+    vTaskDelay(pdMS_TO_TICKS(2));  // Boost and oscillator start (TI: about 1 ms).
+#endif
 }
 
 static void init_i2c(void)
@@ -407,14 +425,23 @@ static void init_i2c(void)
     ESP_ERROR_CHECK(i2c_new_master_bus(&bus_config, &cube.i2c));
 }
 
-static bool init_lp5814(void)
+static bool init_led_driver(void)
 {
-    ESP_ERROR_CHECK(lp5814_create(&cube.lp, cube.i2c, LP5814_I2C_ADDR));
-    if (!lp5814_ping(&cube.lp)) {
-        ESP_LOGE(TAG, "LP5814 not detected (NACK)");
+    ESP_ERROR_CHECK(cube_led_create(&cube.lp, cube.i2c));
+    if (!cube_led_ping(&cube.lp)) {
+        ESP_LOGE(TAG, "%s not detected (NACK), board R%d", CUBE_LED_CHIP, BOARD_REVISION);
+#ifdef PIN_LED_ENABLE
+        ESP_LOGE(TAG, "LED driver EN (GPIO%d) reads %d", PIN_LED_ENABLE, gpio_get_level(PIN_LED_ENABLE));
+#endif
+        // Bring-up help: who does answer on the bus?
+        for (uint16_t addr = 0x08; addr < 0x78; addr++) {
+            if (i2c_master_probe(cube.i2c, addr, 20) == ESP_OK) {
+                ESP_LOGE(TAG, "I2C device answers at 0x%02X", addr);
+            }
+        }
         return false;
     }
-    ESP_LOGI(TAG, "LP5814 detected (ACK)");
+    ESP_LOGI(TAG, "%s detected (ACK), board R%d", CUBE_LED_CHIP, BOARD_REVISION);
     return true;
 }
 
@@ -464,7 +491,7 @@ static void controller_init(void)
     init_gpio();
     measure_battery_once();
     init_i2c();
-    init_lp5814();
+    init_led_driver();
 
     cube.lsm6dsl_ok = lsm6dsl_create(&cube.lsm6dsl, cube.i2c, LSM6DSL_I2C_ADDR) == ESP_OK;
     if (!cube.lsm6dsl_ok) {
@@ -523,9 +550,9 @@ static void setup(void)
 {
     ESP_LOGI(TAG, "cube_app running, BLE %s", BLE_ENABLED ? "enabled" : "off");
     if (LIGHTS_ENABLED) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_stop_cmd(&cube.lp));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_stop(&cube.lp));
     } else {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_init_auto(&cube.lp, LP5814_PEAK_CURRENT_MAX, false));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_init_auto(&cube.lp, false));
     }
 
     if (cube.lsm6dsl_ok) {
@@ -619,34 +646,58 @@ static void process_usb_sense(void)
 static void led_feedback(const uint8_t rgbw[4])
 {
     cube.led_manual = false;  // The blink re-initializes the chip in animation mode.
-    ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_blink_animation(&cube.lp, rgbw));
+    ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_blink(&cube.lp, rgbw));
 }
 
-// The phone app's breathing patterns, as LP5814 shapes. The LED moves
-// through five levels (percent of the colour) with timing codes between them
-// (LP5814_TIME_MS: 11 = 1 s, 12 = 2 s, 13 = 4 s, 14 = 6 s, 15 = 8 s). The
-// LP5814 has no 5 s step, so "coherent" (resonant, 5 in, 5 out) takes 4 s +
-// 1 s each way, at an even pace. The phone app
+// The phone app's breathing patterns, as LED chip shapes. The LED moves
+// through five levels (percent of the colour), taking times_ms between them
+// (0 = skip the step). Only times both chips have are used: the LP5814 has
+// 1, 2, 4, 6 and 8 s steps (the LP5811 has 1.07, 2.06, 4.02, 5.99 and 8.05 s,
+// so on R4 a box breath takes 16.1 s, resonant 10.2 s and energize 3.1 s; the
+// sounds follow the chip's real steps). There is no 5 s step on both, so "coherent" (resonant, 5
+// in, 5 out) takes 4 s + 1 s each way, at an even pace. The phone app
 // (src/mobile/src/lib/routines.ts, PATTERNS) draws the same shapes; a unit
 // test there checks them. Sigh, exhale and triangle are no longer offered by
 // the app (2026-12-14) but stay here for modes already stored on a cube.
 typedef struct {
     const char *name;        // JSON "pattern" value
     uint8_t levels[5];
-    uint8_t times[4];
-    uint32_t inhale_ms;      // From the start of a breath to the exhale (for breath cues)
-    uint32_t exhale_ms;      // From the exhale to the next breath
+    uint16_t times_ms[4];
 } breath_shape_t;
 
 static const breath_shape_t BREATH_SHAPES[BREATH_PATTERN_COUNT] = {
-    [BREATH_BOX]      = {"box",      {0, 100, 100, 0, 0},   {13, 13, 13, 13}, 8000, 8000},   // 4 in, 4 hold, 4 out, 4 hold
-    [BREATH_478]      = {"478",      {0, 100, 100, 100, 0}, {13, 14, 11, 15}, 11000, 8000},  // 4 in, 6+1 hold, 8 out
-    [BREATH_COHERENT] = {"coherent", {0, 80, 100, 20, 0},   {13, 11, 13, 11}, 5000, 5000},   // resonant: 5 in, 5 out
-    [BREATH_SIGH]     = {"sigh",     {0, 70, 100, 0, 0},    {12, 11, 14, 0},  3000, 6000},   // 2 in, 1 top-up in, 6 out
-    [BREATH_EXHALE]   = {"exhale",   {0, 100, 0, 0, 0},     {13, 15, 0, 0},   4000, 8000},   // 4 in, 8 out
-    [BREATH_TRIANGLE] = {"triangle", {0, 100, 100, 0, 0},   {13, 13, 13, 0},  8000, 4000},   // 4 in, 4 hold, 4 out
-    [BREATH_ENERGIZE] = {"energize", {0, 100, 0, 0, 0},     {12, 11, 0, 0},   2000, 1000},   // 2 in, 1 out
+    [BREATH_BOX]      = {"box",      {0, 100, 100, 0, 0},   {4000, 4000, 4000, 4000}},   // 4 in, 4 hold, 4 out, 4 hold
+    [BREATH_478]      = {"478",      {0, 100, 100, 0, 0},   {4000, 7000, 8000, 0}},      // 4 in, 7 hold, 8 out
+    [BREATH_COHERENT] = {"coherent", {0, 100, 0, 0, 0},     {5000, 5000, 0, 0}},         // resonant: 5 in, 5 out
+    [BREATH_SIGH]     = {"sigh",     {0, 70, 100, 0, 0},    {2000, 1000, 6000, 0}},      // 2 in, 1 top-up in, 6 out
+    [BREATH_EXHALE]   = {"exhale",   {0, 100, 0, 0, 0},     {4000, 8000, 0, 0}},         // 4 in, 8 out
+    [BREATH_TRIANGLE] = {"triangle", {0, 100, 100, 0, 0},   {4000, 4000, 4000, 0}},      // 4 in, 4 hold, 4 out
+    [BREATH_ENERGIZE] = {"energize", {0, 100, 0, 0, 0},     {2000, 1000, 0, 0}},         // 2 in, 1 out
 };
+
+// How long the light breathes in (any hold after it included) and out (and
+// any hold after that), with the steps the LED chip really takes: the
+// breathing sounds play at these points. Same rule as breathPhases() in the
+// phone app.
+static void breath_phases_ms(const breath_shape_t *shape, uint32_t *inhale_ms, uint32_t *exhale_ms)
+{
+    uint32_t step_ms[4];
+    cube_led_step_durations(shape->levels, shape->times_ms, step_ms);
+    uint32_t inhale = 0, total = 0;
+    bool out = false;
+    for (int i = 0; i < 4; i++) {
+        const uint32_t ms = step_ms[i];
+        if (shape->levels[i + 1] < shape->levels[i]) {
+            out = true;
+        }
+        if (!out) {
+            inhale += ms;
+        }
+        total += ms;
+    }
+    *inhale_ms = inhale;
+    *exhale_ms = total - inhale;
+}
 
 static const breath_shape_t *current_breath_shape(void)
 {
@@ -701,19 +752,22 @@ static void start_breathing_lights(void)
     uint8_t rgbw[4];
     session_rgbw(rgbw, 100);
     cube.led_manual = false;
-    esp_err_t err = lp5814_init_auto(&cube.lp, LP5814_PEAK_CURRENT_MAX, BREATHING_EXPONENTIAL);
+    esp_err_t err = cube_led_init_auto(&cube.lp, BREATHING_EXPONENTIAL);
     if (err == ESP_OK) {
-        err = lp5814_led_all_shape(&cube.lp, rgbw, shape->levels, shape->times,
-                                   LP5814_REPEAT_FOREVER, BREATHING_FLOOR_PERCENT);
+        err = cube_led_shape(&cube.lp, rgbw, shape->levels, shape->times_ms, BREATHING_FLOOR_PERCENT);
     }
     if (err == ESP_OK) {
-        err = lp5814_start_cmd(&cube.lp);
+        err = cube_led_start(&cube.lp);
     }
     ESP_ERROR_CHECK_WITHOUT_ABORT(err);
+    // The breath clock (sounds and restarts) starts with the light.
+    cube.breath_light_ms = ticks_ms();
+    cube.next_breath_cue_ms = cube.breath_light_ms;
+    cube.breath_cue_inhale = true;
 }
 
 // After the breathing time: a steady glow in the session colour. The chip
-// fades to the new level by itself (STILL_LIGHT_FADE_CODE). Already in manual
+// fades to the new level by itself (STILL_LIGHT_FADE_MS). Already in manual
 // mode (e.g. dimming at the goal), only the level changes, so it fades
 // smoothly from the current glow.
 static void start_still_light(void)
@@ -722,24 +776,14 @@ static void start_still_light(void)
     session_rgbw(rgbw, STILL_LIGHT_PERCENT);
     esp_err_t err = ESP_OK;
     if (!cube.led_manual) {
-        err = lp5814_init_manual(&cube.lp, LP5814_PEAK_CURRENT_MAX, 0, BREATHING_EXPONENTIAL,
-                                 STILL_LIGHT_FADE_CODE);
+        err = cube_led_init_manual(&cube.lp, BREATHING_EXPONENTIAL, STILL_LIGHT_FADE_MS);
         cube.led_manual = err == ESP_OK;
     }
     if (err == ESP_OK) {
-        err = lp5814_set_rgbw(&cube.lp, rgbw);
+        err = cube_led_set_rgbw(&cube.lp, rgbw);
     }
     ESP_ERROR_CHECK_WITHOUT_ABORT(err);
-
-    // Read back what the chip is doing: AUTO_EN bits (low nibble of
-    // DEV_CONFIG3) must be 0, and the manual PWM must hold the still level.
-    uint8_t config3 = 0xEE, pwm[4] = {0};
-    lp5814_read_reg(&cube.lp, 0x04, &config3);
-    for (int i = 0; i < 4; i++) {
-        lp5814_read_reg(&cube.lp, 0x18 + i, &pwm[i]);
-    }
-    ESP_LOGI(TAG, "Still light: DEV_CONFIG3=0x%02X (auto bits %s), PWM W,B,G,R = %u,%u,%u,%u",
-             config3, (config3 & 0x0F) == 0 ? "off" : "ON", pwm[0], pwm[1], pwm[2], pwm[3]);
+    cube_led_log_state(&cube.lp, "Still light");   // What the chip is really doing.
 }
 
 // Lights out at the goal (no "continue"): a still light fades out; an
@@ -747,9 +791,9 @@ static void start_still_light(void)
 static void stop_session_lights(void)
 {
     if (cube.led_manual) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_set_rgbw(&cube.lp, (const uint8_t[4]){0, 0, 0, 0}));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_set_rgbw(&cube.lp, (const uint8_t[4]){0, 0, 0, 0}));
     } else {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_stop_cmd(&cube.lp));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_stop(&cube.lp));
     }
 }
 
@@ -826,7 +870,7 @@ static void finish_mode_switch(void)
 // Mode selection (one tap on the table, then finger taps; drivers/mode_select.c)
 // ============================================================
 
-#define MODE_GLOW_FADE_CODE  2      // LP5814 timing code: the glow changes over 100 ms (lift-and-place tuned).
+#define MODE_GLOW_FADE_MS    100    // The glow changes over 100 ms (lift-and-place tuned; LP5811: 90 ms).
 #define MODE_GLOW_OFF_MS     2500   // After fading the glow out, power the LED chip down.
 
 // A soft steady glow in the active mode's colour while selecting.
@@ -843,11 +887,11 @@ static void show_mode_glow(void)
     }
     esp_err_t err = ESP_OK;
     if (!cube.led_manual) {
-        err = lp5814_init_manual(&cube.lp, LP5814_PEAK_CURRENT_MAX, 0, BREATHING_EXPONENTIAL, MODE_GLOW_FADE_CODE);
+        err = cube_led_init_manual(&cube.lp, BREATHING_EXPONENTIAL, MODE_GLOW_FADE_MS);
         cube.led_manual = err == ESP_OK;
     }
     if (err == ESP_OK) {
-        err = lp5814_set_rgbw(&cube.lp, c);
+        err = cube_led_set_rgbw(&cube.lp, c);
     }
     ESP_ERROR_CHECK_WITHOUT_ABORT(err);
 }
@@ -863,10 +907,10 @@ static void fade_mode_glow(void)
         return;
     }
     if (cube.led_manual) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_set_rgbw(&cube.lp, (const uint8_t[4]){0, 0, 0, 0}));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_set_rgbw(&cube.lp, (const uint8_t[4]){0, 0, 0, 0}));
         cube.glow_off_at_ms = ticks_ms() + MODE_GLOW_OFF_MS;
     } else {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_shutdown(&cube.lp));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_shutdown(&cube.lp));
     }
 }
 
@@ -878,7 +922,7 @@ static void process_glow_off(void)
     }
     cube.glow_off_at_ms = 0;
     if (LIGHTS_ENABLED && !cube.glow_on && cube.mode != MODE_START) {
-        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_shutdown(&cube.lp));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_shutdown(&cube.lp));
         cube.led_manual = false;
     }
 }
@@ -963,14 +1007,21 @@ static void play_session_end_sound(void)
     }
 }
 
-// Start inhale/exhale cues in step with the breathing pattern. The LED
-// pattern starts with "rise" (inhale), so the first cue is now.
+// The breath clock: at each breath's start the ESP32 restarts the light's
+// breath (so the LED chip's own clock, ~0.2 % off, can't add up over a
+// session; the user asked, 2026-12-17), and plays the inhale/exhale sounds
+// if they are on. The LED pattern starts with "rise" (inhale), so the first
+// cue is now.
 static void start_breath_cues(void)
 {
     cube.breath_cue_inhale = true;
-    cube.breath_cue_scheduled = SOUNDS_ENABLED && BREATH_CUES_ENABLED && cube.settings.breath_sound;
+    cube.breath_cue_scheduled = true;
+    cube.breath_sound_on = SOUNDS_ENABLED && BREATH_CUES_ENABLED && cube.settings.breath_sound;
     cube.next_breath_cue_ms = ticks_ms();
 }
+
+// No restart right after the light started a breath itself.
+#define BREATH_RESTART_MIN_MS 500
 
 static void process_breath_cues(void)
 {
@@ -984,15 +1035,23 @@ static void process_breath_cues(void)
     if (late < 0) {
         return;
     }
-    if (late <= BREATH_CUE_MAX_LATE_MS) {
+    if (cube.breath_cue_inhale && LIGHTS_ENABLED &&
+        ticks_ms() - cube.breath_light_ms >= BREATH_RESTART_MIN_MS) {
+        // A new breath: start the light's breath again from the bottom (a
+        // late restart just holds the bottom glow a moment longer).
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_breath_restart(&cube.lp));
+        cube.breath_light_ms = ticks_ms();
+    }
+    if (cube.breath_sound_on && late <= BREATH_CUE_MAX_LATE_MS) {
         if (cube.breath_cue_inhale) {
             alarm_inhale_cue(&cube.alarm);
         } else {
             alarm_exhale_cue(&cube.alarm);
         }
     }
-    const breath_shape_t *shape = current_breath_shape();
-    int64_t wait = cube.breath_cue_inhale ? shape->inhale_ms : shape->exhale_ms;
+    uint32_t inhale_ms, exhale_ms;
+    breath_phases_ms(current_breath_shape(), &inhale_ms, &exhale_ms);
+    int64_t wait = cube.breath_cue_inhale ? inhale_ms : exhale_ms;
     if (wait < 1) {
         wait = 1;
     }
@@ -1139,7 +1198,7 @@ static void reset_session(void)
     }
     if (LIGHTS_ENABLED) {
         wait_for_feedback(t);
-        ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_shutdown(&cube.lp));
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_shutdown(&cube.lp));
     }
     comm_state_changed();
 }
@@ -1262,7 +1321,7 @@ static void on_reminder(void)
     if (cube.led_off_pending) {
         cube.led_off_pending = false;
         if (LIGHTS_ENABLED && cube.mode == MODE_RESET) {
-            ESP_ERROR_CHECK_WITHOUT_ABORT(lp5814_shutdown(&cube.lp));
+            ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_shutdown(&cube.lp));
             cube.led_manual = false;
         }
         return;
@@ -2528,6 +2587,21 @@ static void idle(void)
 // Main loop
 // ============================================================
 
+// Bring-up: the LED chip's state once a second during a session on USB.
+static void process_led_trace(void)
+{
+    static int64_t next_ms;
+    if (LED_TRACE_MS <= 0 || !LIGHTS_ENABLED || !cube.usb_power_present || cube.mode != MODE_START) {
+        return;
+    }
+    const int64_t now = ticks_ms();
+    if (now < next_ms) {
+        return;
+    }
+    next_ms = now + LED_TRACE_MS;
+    cube_led_log_state(&cube.lp, cube.led_manual ? "LED glow" : "LED breathing");
+}
+
 // One pass of the cube's work. Physical input is handled first.
 static void loop_once(void)
 {
@@ -2542,6 +2616,7 @@ static void loop_once(void)
     process_remote_commands();
     process_ble();
     process_event_dump();
+    process_led_trace();
 }
 
 void cube_app_main(void)

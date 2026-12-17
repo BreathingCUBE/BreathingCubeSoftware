@@ -1,7 +1,7 @@
 set(requires
     bt              # NimBLE
     nvs_flash       # Saved settings (was settings.json)
-    esp_driver_i2c  # LP5814 + LSM6DSL
+    esp_driver_i2c  # LED driver (LP5814 or LP5811) + LSM6DSL
     esp_driver_gpio
     esp_driver_ledc # Speaker PWM
     esp_adc         # Battery voltage
@@ -20,7 +20,9 @@ idf_component_register(
         "main.c"
         "cube_app.c"
         "drivers/cube_time.c"
-        "drivers/lp5814_led_driver.c"
+        "drivers/lp5814_led_driver.c"   # R3
+        "drivers/lp5811_led_driver.c"   # R4
+        "drivers/led_curve.c"
         "drivers/lsm6dsl.c"
         "drivers/alarm.c"
         "drivers/battery_measurement.c"

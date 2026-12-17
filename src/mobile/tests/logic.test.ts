@@ -204,36 +204,50 @@ import { readFileSync } from 'node:fs';
 
 import { PATTERNS, PATTERN_ORDER, breathPhases } from '../src/lib/routines.ts';
 
-const LP5814_TIME_MS = [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 1000, 2000, 4000, 6000, 8000];
+// The firmware's shape table: name, five levels (percent), four step times (ms).
+function firmwareShapes(): Map<string, { levels: number[]; times: number[] }> {
+  const source = readFileSync(new URL('../../cube_idf/main/cube_app.c', import.meta.url), 'utf8');
+  const shape = /\[BREATH_\w+\]\s*=\s*\{"(\w+)",\s*\{([\d,\s]+)\},\s*\{([\d,\s]+)\}\}/g;
+  const numbers = (list: string) => list.split(',').map((s) => Number(s.trim()));
+  return new Map([...source.matchAll(shape)].map((m) => [m[1], { levels: numbers(m[2]), times: numbers(m[3]) }]));
+}
 
 test('every app breathing pattern is exactly what the cube firmware draws', () => {
-  const source = readFileSync(new URL('../../cube_idf/main/cube_app.c', import.meta.url), 'utf8');
   const firmware = new Map<string, [number, number][]>();
-  const shape = /\[BREATH_\w+\]\s*=\s*\{"(\w+)",\s*\{([\d,\s]+)\},\s*\{([\d,\s]+)\}/g;
-  for (const m of source.matchAll(shape)) {
-    const levels = m[2].split(',').map((s) => Number(s.trim()));
-    const codes = m[3].split(',').map((s) => Number(s.trim()));
+  for (const [name, { levels, times }] of firmwareShapes()) {
     const steps: [number, number][] = [];
     for (let i = 0; i < 4; i++) {
-      const seconds = LP5814_TIME_MS[codes[i]] / 1000;
-      if (seconds > 0) steps.push([levels[i + 1] / 100, seconds]);
+      if (times[i] > 0) steps.push([levels[i + 1] / 100, times[i] / 1000]);
     }
-    firmware.set(m[1], steps);
+    firmware.set(name, steps);
   }
   // The firmware may know more (retired patterns stay, for modes already on a cube).
   for (const name of PATTERN_ORDER) assert.ok(firmware.has(name), `${name}: the firmware draws it`);
   for (const name of PATTERN_ORDER) {
     assert.deepEqual(PATTERNS[name].segments, firmware.get(name), `${name}: same light steps`);
-    assert.ok(PATTERNS[name].segments.length <= 4, `${name}: at most four LP5814 steps`);
+    assert.ok(PATTERNS[name].segments.length <= 4, `${name}: at most four LED chip steps`);
+    // Whole seconds up to 8: the cube chains the LED chip's slopes to match.
+    for (const [, seconds] of PATTERNS[name].segments) assert.ok(Number.isInteger(seconds) && seconds >= 1 && seconds <= 8, `${name}: ${seconds} s step`);
     assert.ok(PATTERNS[name].why.length > 0 && PATTERNS[name].why.length <= 110, `${name}: a short reason`);
   }
 });
 
 test('breathing sounds keep the same time in the app and on the cube', () => {
   const source = readFileSync(new URL('../../cube_idf/main/cube_app.c', import.meta.url), 'utf8');
-  const shape = /\[BREATH_\w+\]\s*=\s*\{"(\w+)",\s*\{[\d,\s]+\},\s*\{[\d,\s]+\},\s*(\d+),\s*(\d+)\}/g;
-  const firmware = new Map([...source.matchAll(shape)].map((m) => [m[1], { inhale: Number(m[2]) / 1000, exhale: Number(m[3]) / 1000 }]));
-  for (const name of PATTERN_ORDER) assert.deepEqual(breathPhases(name), firmware.get(name), `${name}: same breath in and out`);
+  // The cube works out breath in / out from its own shape table with the app's rule.
+  assert.match(source, /breath_phases_ms\(current_breath_shape\(\)/);
+  const shapes = firmwareShapes();
+  for (const name of PATTERN_ORDER) {
+    const { levels, times } = shapes.get(name)!;
+    let inhale = 0;
+    let out = false;
+    for (let i = 0; i < 4; i++) {
+      if (levels[i + 1] < levels[i]) out = true;
+      if (!out) inhale += times[i];
+    }
+    const total = times.reduce((a, b) => a + b, 0);
+    assert.deepEqual(breathPhases(name), { inhale: inhale / 1000, exhale: (total - inhale) / 1000 }, `${name}: same breath in and out`);
+  }
   assert.deepEqual(breathPhases('coherent'), { inhale: 5, exhale: 5 });
   assert.deepEqual(breathPhases('energize'), { inhale: 2, exhale: 1 });
 });

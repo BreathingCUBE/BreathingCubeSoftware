@@ -33,10 +33,10 @@ export interface PatternInfo {
   detail: string; // the timing in words
   why: string; // when to choose it
   /**
-   * The light's shape for one breath, exactly as the cube draws it: steps of
-   * [level 0..1, seconds], starting from dark. Only LP5814 step lengths are
-   * possible (1, 2, 4, 6 or 8 s here) and at most four steps (a unit test
-   * checks this against the firmware).
+   * The light's shape for one breath, as the cube draws it: steps of
+   * [level 0..1, seconds], starting from the bottom; rises and falls ease in
+   * and out like a real breath. At most four steps of whole seconds up to 8
+   * (a unit test checks this against the firmware).
    */
   segments: [number, number][];
 }
@@ -46,8 +46,7 @@ export const PATTERNS: Record<BreathPattern, PatternInfo> = {
   coherent: {
     label: 'Resonant', title: 'Resonant breathing', detail: 'In 5 · out 5',
     why: 'Anxiety disorders; building stress resilience; emotional regulation.',
-    // The LED chip has no 5 s step: 4 s + 1 s each way, at an even pace.
-    segments: [[0.8, 4], [1, 1], [0.2, 4], [0, 1]],
+    segments: [[1, 5], [0, 5]],
   },
   box: {
     label: 'Box', title: 'Box breathing', detail: 'In 4 · hold 4 · out 4 · hold 4',
@@ -57,7 +56,7 @@ export const PATTERNS: Record<BreathPattern, PatternInfo> = {
   '478': {
     label: '4-7-8', title: '4-7-8 breathing', detail: 'In 4 · hold 7 · out 8',
     why: 'Calm nervous system and winding down for sleep.',
-    segments: [[1, 4], [1, 6], [1, 1], [0, 8]], // 7 s hold = 6 + 1 on the LED chip
+    segments: [[1, 4], [1, 7], [0, 8]],
   },
   energize: {
     label: 'Energize', title: 'Energize', detail: 'In 2 · out 1',

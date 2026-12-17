@@ -34,6 +34,7 @@ extern const uint16_t LP5814_TIME_MS[16];
 typedef struct {
     i2c_master_dev_handle_t dev;
     uint8_t current_pwm[4];   // Last manual PWM written, physical OUT0..3 (W,B,G,R).
+    bool breathing;           // lp5814_breath() is what is loaded.
 } lp5814_t;
 
 // Add the chip to an I2C bus. Does not talk to it yet.
@@ -94,6 +95,21 @@ esp_err_t lp5814_led_all_breathing_floor(lp5814_t *led, const uint8_t rgbw[4],
 esp_err_t lp5814_led_all_shape(lp5814_t *led, const uint8_t rgbw[4], const uint8_t levels[5],
                                const uint8_t times[4], uint8_t repeat_times,
                                uint8_t floor_percent);
+
+// A breath repeated forever, shaped like a real one (see led_curve.h): up to
+// 16 slopes chained on engine 0, colour from DC current (peak_current x
+// rgbw / 255). Call after lp5814_init_auto(.., exponential = false), then start.
+esp_err_t lp5814_breath(lp5814_t *led, const uint8_t rgbw[4], const uint8_t levels[5],
+                        const uint16_t times_ms[4], uint8_t peak_current, uint8_t floor_percent);
+
+// Start the loaded breath again from its beginning (the START command; not
+// measured on the LP5814: if it ignores START while playing, the breath just
+// carries on). Does nothing unless a breath is what the chip is playing.
+esp_err_t lp5814_breath_restart(lp5814_t *led);
+
+// How long each of the four steps of lp5814_breath() really takes.
+void lp5814_breath_step_ms(const uint8_t levels[5], const uint16_t times_ms[4], uint8_t floor_percent,
+                           uint32_t step_ms[4]);
 
 // ---- Ready-made animations (each starts the engine) ----
 esp_err_t lp5814_success_animation(lp5814_t *led);

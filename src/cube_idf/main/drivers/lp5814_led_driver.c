@@ -1,5 +1,8 @@
 // lp5814_led_driver.c - port of drivers/lp5814_ledDriver.py.
 #include "lp5814_led_driver.h"
+#include "led_curve.h"
+
+#include <string.h>
 
 #include "cube_time.h"
 #include "esp_check.h"
@@ -110,6 +113,7 @@ esp_err_t lp5814_start_cmd(lp5814_t *led)
 
 esp_err_t lp5814_stop_cmd(lp5814_t *led)
 {
+    led->breathing = false;
     ESP_RETURN_ON_ERROR(lp5814_write_reg(led, STOP_CMD_REG, STOP_CMD_VALUE), TAG, "stop failed");
 
     // Wait for the hardware to finish stopping before changing patterns.
@@ -165,6 +169,7 @@ esp_err_t lp5814_reset(lp5814_t *led)
 static esp_err_t lp5814_init(lp5814_t *led, bool auto_mode, uint8_t peak_current,
                              uint8_t initial_pwm, bool exponential, uint8_t fade_code)
 {
+    led->breathing = false;
     sleep_ms(2);  // Power-up margin.
     ESP_RETURN_ON_ERROR(lp5814_write_reg(led, CHIP_ENABLE_REGISTER, CHIP_ENABLE), TAG, "enable");
     ESP_RETURN_ON_ERROR(lp5814_stop_cmd(led), TAG, "stop");
@@ -341,6 +346,89 @@ esp_err_t lp5814_led_all_shape(lp5814_t *led, const uint8_t rgbw[4], const uint8
                             TAG, "all_shape");
     }
     return ESP_OK;
+}
+
+// ---------- Breath shapes ----------
+//
+// One pattern holds only 4 slopes, but an engine plays up to 4 patterns in
+// order (ENGINE_CONFIG0 ORDER0..3, bits 1-0 .. 7-6), so engine 0 chains
+// patterns 0..3 = 16 slopes and repeats them forever (ENGINE_CONFIG6 = 3).
+// Every output follows engine 0 (DEV_CONFIG4 = 0) with the same PWM curve;
+// the colour comes from each output's DC current instead. init_auto() and
+// init_manual() put the one-pattern-per-output setup and full DC back.
+void lp5814_breath_step_ms(const uint8_t levels[5], const uint16_t times_ms[4], uint8_t floor_percent,
+                           uint32_t step_ms[4])
+{
+    led_curve_t plan;
+    led_curve_plan(levels, times_ms, floor_percent, LP5814_TIME_MS, LED_CURVE_MAX_SEGMENTS, true, &plan);
+    memcpy(step_ms, plan.step_ms, sizeof(plan.step_ms));
+}
+
+esp_err_t lp5814_breath(lp5814_t *led, const uint8_t rgbw[4], const uint8_t levels[5],
+                        const uint16_t times_ms[4], uint8_t peak_current, uint8_t floor_percent)
+{
+    if (floor_percent > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (int i = 0; i < 5; i++) {
+        if (levels[i] > 100) {
+            return ESP_ERR_INVALID_ARG;
+        }
+    }
+    led_curve_t plan;
+    led_curve_plan(levels, times_ms, floor_percent, LP5814_TIME_MS, LED_CURVE_MAX_SEGMENTS, false, &plan);
+    if (plan.count == 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ESP_RETURN_ON_ERROR(lp5814_stop_cmd(led), TAG, "breath: stop");  // Unlocks the engine registers.
+
+    // Colour: {R, G, B, W} -> physical OUT0..3 = W, B, G, R, as DC current.
+    const uint8_t physical[4] = {rgbw[3], rgbw[2], rgbw[1], rgbw[0]};
+    for (uint8_t channel = 0; channel < 4; channel++) {
+        const uint8_t dc = (uint8_t)(((uint32_t)peak_current * physical[channel] + 127) / 255);
+        ESP_RETURN_ON_ERROR(lp5814_write_reg(led, MANUAL_DC_START + channel, dc), TAG, "breath: dc");
+    }
+
+    // Brightness: one PWM curve for all outputs.
+    uint8_t pwm[LED_CURVE_MAX_SEGMENTS + 1];
+    for (int p = 0; p <= plan.count; p++) {
+        pwm[p] = (uint8_t)(255.0f * plan.level[p] + 0.5f);
+    }
+    const int patterns = (plan.count + 3) / 4;
+    for (int u = 0; u < patterns; u++) {
+        const uint8_t base = PATTERN_START + u * PATTERN_GAP;
+        // No pauses; PT 1 = the slopes play once per pass (on the LP5814, PT 0
+        // skips them and only shows PWM0 and PWM4; the blink uses 1 too).
+        uint8_t reg[PATTERN_GAP] = {0x00, 0x01};
+        uint8_t t[4];
+        for (int k = 0; k < 5; k++) {              // Past the last point: stay there.
+            const int p = 4 * u + k;
+            reg[2 + k] = pwm[p <= plan.count ? p : plan.count];
+        }
+        for (int k = 0; k < 4; k++) {              // 0 = no slope.
+            const int s = 4 * u + k;
+            t[k] = s < plan.count ? plan.code[s] : 0;
+        }
+        reg[7] = (uint8_t)((t[1] << 4) | t[0]);
+        reg[8] = (uint8_t)((t[3] << 4) | t[2]);
+        for (uint8_t offset = 0; offset < PATTERN_GAP; offset++) {
+            ESP_RETURN_ON_ERROR(lp5814_write_reg(led, base + offset, reg[offset]), TAG, "breath: pattern");
+        }
+    }
+    ESP_RETURN_ON_ERROR(lp5814_write_reg(led, DEV_CONFIG4_REGISTER, 0x00), TAG, "breath: OUTn -> ENGINE0");
+    ESP_RETURN_ON_ERROR(lp5814_write_reg(led, ENGINE_CONFIG0_REGISTER, 0xE4), TAG, "breath: orders");
+    ESP_RETURN_ON_ERROR(lp5814_write_reg(led, ENGINE_CONFIG4_REGISTER, (uint8_t)((1u << patterns) - 1)),
+                        TAG, "breath: order enables");
+    ESP_RETURN_ON_ERROR(lp5814_write_reg(led, ENGINE_CONFIG5_REGISTER, 0), TAG, "breath: engines 2-3 off");
+    ESP_RETURN_ON_ERROR(lp5814_write_reg(led, ENGINE_CONFIG6_REGISTER, 0x03), TAG, "breath: repeat forever");
+    ESP_RETURN_ON_ERROR(lp5814_update_cmd(led), TAG, "breath: update");
+    led->breathing = true;
+    return ESP_OK;
+}
+
+esp_err_t lp5814_breath_restart(lp5814_t *led)
+{
+    return led->breathing ? lp5814_start_cmd(led) : ESP_OK;
 }
 
 // ---------- Ready-made animations ----------

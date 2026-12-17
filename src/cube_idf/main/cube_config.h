@@ -4,6 +4,13 @@
 
 #include <stdbool.h>
 
+// ---- Board ----
+// 3 = the R3 prototype (LP5814 LED driver).
+// 4 = PCB R4 (LP5811 LED driver with boost; GPIOs remapped). Pins below are
+//     from BreathingCubeHardware/BreathingCubeR4 (main.SchDoc, bms.SchDoc).
+#define BOARD_REVISION         4
+
+#if BOARD_REVISION == 3
 // ---- Pins (board R3) ----
 #define PIN_I2C_SDA            6
 #define PIN_I2C_SCL            7
@@ -12,9 +19,35 @@
 #define PIN_SPEAKER            10
 #define PIN_BATTERY_ADC        1
 #define PIN_BATTERY_ENABLE     5    // Drive high to connect the battery divider.
+#else
+// ---- Pins (board R4) ----
+#define PIN_BATTERY_ADC        0    // AIn_BatteryV: battery through the 10k/12k divider.
+#define PIN_LED_ENABLE         1    // IMU_INT2_OR_LP5814_EN -> R5 (0 R) -> LP5811 EN: high = boost on, chip
+                                    // answers on I2C. (R33 to IMU INT2 is not fitted.)
+#define PIN_BATTERY_ENABLE     3    // V_BATT_MEASURE_EN: drive high to connect the divider.
+#define PIN_SPEAKER            4    // PWM_BUZZER: AO3400A gate; the piezo (LS1) sits on 3V3.
+#define PIN_IMU_INT1           5    // LSM6DSL INT1: ~11 ms high pulse per tap.
+#define PIN_I2C_SDA            6
+#define PIN_I2C_SCL            7
+#define PIN_BOOT_BUTTON        9    // SW2 (BOOT, pulled up). Not used.
+#define PIN_USB_SENSE          10   // IS_USB = LM66200 ST, pulled up to 3V3. Active low: 0 = USB present.
+#define PIN_DEBUG_LED_1        20   // GPIO_EXTRA_1: J1 and LED1 (220 R). Not used.
+#define PIN_DEBUG_LED_2        21   // GPIO_EXTRA_2: J1 and LED1 (220 R). Not used.
+#endif
 
-#define LP5814_I2C_ADDR        0x2C
+#define LP5814_I2C_ADDR        0x2C   // R3
+#define LP5811_I2C_CHIP        0x16   // R4: LP5811C in the BOM (I2C 0x58..0x5B). The driver uses
+                                      // whichever version answers: the first R4 board's (2026-12-16)
+                                      // answers as an LP5811A (chip 0x14, I2C 0x50..0x53).
+#define LP5811_BOOST_MV        3000   // R4 LED supply: boost to this, or pass the input through
+                                      // above it (the setting of the MicroPython driver).
+#define LP5811_LED_CURRENT_UA  50000  // R4: each LED colour at full brightness (max 51 mA; the
+                                      // Cree CLQ6B is rated 180-200 mA). The user's choice, 2026-12-16.
 #define LSM6DSL_I2C_ADDR       0x6A
+
+// Bring-up: while a session runs on USB power, log the LED chip's state
+// (faults, PWM) this often. 0 = off.
+#define LED_TRACE_MS           0
 
 // ---- Wireless ----
 // true  = BLE commands/status (drivers/ble_manager.c): always on while USB is
@@ -37,7 +70,7 @@ typedef enum {
 
 // ---- Taps and LED feedback ----
 #define DOUBLE_TAP_WINDOW_MS        700
-#define TAP_FEEDBACK_MS             700   // LP5814 timing codes {2, 3, 4, 5} total 700 ms.
+#define TAP_FEEDBACK_MS             700   // The blink: 0.1 + 0.15 + 0.2 + 0.25 s (LP5811: ~0.63 s).
 #define TAP_FEEDBACK_BRIGHTNESS     150
 // First-tap blink brightness, percent of the colour's full brightness
 // (was 50; brighter so the top tap is easy to see).
@@ -188,23 +221,30 @@ typedef enum {
 
 #define LIGHTS_ENABLED              true
 // Breathing brightness curve. false = linear (the Python setting).
-// true = the LP5814's exponential curve. Tested on the R3 cube (2026-11-30):
-// exponential made the slow breathing visibly flicker, linear did not.
-// Keep false unless the hardware changes. (The short feedback blinks use the
-// exponential curve; they are too quick for it to show.)
+// true = the LED chip's exponential curve. Neither chip's exponential curve
+// is smooth enough for a slow breath: on R3 (2026-11-30) and R4 (2026-12-16,
+// the LP5811 steps through a 64-level table) it visibly flickered. Keep false.
+// (The short feedback blinks use the exponential curve; they are too quick
+// for it to show.)
 #define BREATHING_EXPONENTIAL       false
-// Lowest breathing brightness, in percent of the session colour; the LED
-// stays faintly lit at the bottom of each breath instead of going dark.
-// Did not cure the flicker above (that was the exponential curve).
-// 0 = fade fully out (the Python behaviour).
-#define BREATHING_FLOOR_PERCENT     0
+// Breaths are drawn like a real one instead (drivers/led_curve.c): the light
+// eases in and out like lung volume, evenly to the eye, from up to 12 (R4) or
+// 16 (R3) straight slopes in the chip's smooth linear mode. The user found
+// the earlier curve (speeding up into the top) stressful, 2026-12-17.
+// Breathing floor: brightness at the bottom of each breath, percent of full.
+// A glow (about half of full to the eye) instead of dark: PWM has 256 levels,
+// and near the bottom each one is a big relative step (+100 %, +50 %, ...)
+// that shows on a slow breath. 8 % (PWM 20, steps up to +5 %) still looked
+// rough at the bottom to the user; at 20 % (PWM 51) no step is over +2 %
+// (2026-12-17).
+#define BREATHING_FLOOR_PERCENT     20
 // Still light (after the routine's breathing time): a steady glow in the
 // session colour, at this percent of the colour's full brightness. The switch
 // from breathing is immediate, so it also marks "breathing is done".
 #define STILL_LIGHT_PERCENT         100
-// The still light fades in (and later dims or fades out) in hardware over this
-// LP5814 timing code: 11 = 1 s, 12 = 2 s, 13 = 4 s. 0 = switch instantly.
-#define STILL_LIGHT_FADE_CODE       12
+// The still light fades in (and later dims or fades out) in the LED chip over
+// this long (the chip's nearest step; LP5811: 2.06 s). 0 = switch instantly.
+#define STILL_LIGHT_FADE_MS         2000
 // Two soft wooden clacks when the breathing time ends and the still light starts.
 #define BREATH_END_SOUND_ENABLED    true
 // "Continue after timer": once the goal time is reached the cube shows a steady
