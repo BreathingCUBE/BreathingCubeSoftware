@@ -124,7 +124,9 @@ typedef enum {
 // (Tried first, 2026-12-09: a double drop then a lift, which the knock's
 // jolt spoiled; one tap and a lift, which picking the cube up or putting it
 // down set off by accident; a double drop then a finger tap in the hand.)
-#define MODE_SELECT_ENABLED         true
+// (2026-12-13: replaced by lift to choose, below, so a first drop no longer
+// waits for finger taps and the start is never held up.)
+#define MODE_SELECT_ENABLED         false
 #define MODE_SELECT_IDLE_MS         3000
 // Finger taps only count on a cube standing upright on the table: tilt from
 // upright just before the tap. Resting on the table it reads 0.5-0.7 deg.
@@ -136,6 +138,38 @@ typedef enum {
 // 1: after a first drop and while selecting, on USB, print each reading as
 // "M,<ms>,<state>,<shake mg>,<tilt from upright deg>,<report>,<finger tap?>,<x>,<y>,<z mg>".
 #define MODE_SELECT_TRACE           0
+
+// ---- Lift to choose: start first, then pick the mode in the hand (drivers/mode_select.c) ----
+// A double drop starts the session at once, in the active mode. Lift the cube
+// within LIFT_WATCH_MS and finger taps count: the first pauses the session
+// and glows in the next mode's colour; each further one moves on again. Tap
+// it on the table twice to confirm: the session starts again, in that mode.
+// Left on the table without that for LIFT_CHOSEN_IDLE_MS, the mode chosen
+// stays selected and nothing starts. Lifted and put down with no finger tap
+// (as when holding it to double tap, to stop), nothing changes and the tap
+// on the table counts as usual. Not lifted in time: the session goes on.
+#define LIFT_SELECT_ENABLED         true
+#define LIFT_WATCH_MS               3000  // Lift within this after the start.
+#define LIFT_SETTLE_MS              400   // The start's own landing rings this long (its jolt looked like a lift).
+// Lifted: off the table, i.e. not standing still (shakiness under
+// LIFT_REST_MG) and upright (within LIFT_TILT_DEG; on the table it reads
+// 0.5-0.7 deg), for LIFT_MIN_MS without landing again. Picking it straight
+// back up after the start counts too. A double drop to stop lifts it for
+// ~100-200 ms and lands, so it does not count.
+#define LIFT_TILT_DEG               4.0f
+#define LIFT_MIN_MS                 250
+#define LIFT_REST_MG                15.0f // At rest: shakiness under this (on the table it reads a few mg).
+#define LIFT_TAP_DELAY_MS           400   // No finger taps this soon after the lift (picking it up jolts).
+#define LIFT_HAND_IDLE_MS           4000  // Lifted but no finger tap this long: nothing is being chosen.
+// Back on the table: upright within PLACE_UPRIGHT_MAX_DEG and at rest. With
+// no mode chosen, for PLACE_AFTER_LANDING_MS after a landing on the table,
+// or PLACE_REST_MS without one (set down gently): watching goes on. With a
+// mode chosen, for LIFT_CHOSEN_IDLE_MS with no double tap: choosing ends.
+#define PLACE_UPRIGHT_MAX_DEG       6.0f
+#define PLACE_LANDING_VALID_MS      1500
+#define PLACE_AFTER_LANDING_MS      150
+#define PLACE_REST_MS               1500
+#define LIFT_CHOSEN_IDLE_MS         5000
 
 // ---- Low power ----
 // Light sleep only runs on battery. While USB power is present the chip stays
@@ -200,5 +234,6 @@ typedef enum {
     END_SOUND_NONE,
 } end_sound_t;
 #define SESSION_END_SOUND           END_SOUND_PHRASE
-#define BREATH_CUES_ENABLED         false  // Soft tone on each inhale/exhale. Off by default.
+#define BREATH_CUES_ENABLED         true   // Allows a soft tone on each inhale/exhale; each mode turns
+                                           // them on with the app's "Breathing sounds" (breath_sound).
 #define BREATH_CUE_MAX_LATE_MS      300    // Skip a cue that is this late instead of playing it off-beat.

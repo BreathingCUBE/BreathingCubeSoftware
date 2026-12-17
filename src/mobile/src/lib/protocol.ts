@@ -162,6 +162,8 @@ export interface CubeSettings {
   colorEverySeconds?: number;
   /** Stopwatch: steady light instead of breathing. */
   stillLight?: boolean;
+  /** A soft tone as each breath in and out begins. */
+  breathSound?: boolean;
 }
 
 /** Same limit as the firmware's MAX_COMMAND_BYTES. */
@@ -184,6 +186,7 @@ export function settingsCommand(s: CubeSettings): string {
     continue: s.continueAfter,
     // Always sent: a mode command starts from what the slot held before.
     stopwatch,
+    sound: s.breathSound === true,
   };
   if (stopwatch) body.color_every = Math.max(0, Math.round(s.colorEverySeconds ?? 0));
   return JSON.stringify(body);

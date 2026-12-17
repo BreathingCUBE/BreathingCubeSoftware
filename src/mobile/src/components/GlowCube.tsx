@@ -11,7 +11,7 @@ import { PATTERNS, type BreathPattern } from '@/lib/routines';
 
 const SMALL = 0.86;
 
-export function GlowCube({ color, pattern, still = false, size = 184, flashKey = 0, flashes = 2, ringKey = 0 }: {
+export function GlowCube({ color, pattern, still = false, size = 184, flashKey = 0, flashes = 2, ringKey = 0, onBreath }: {
   color: string; // #rrggbb
   pattern: BreathPattern;
   /** A steady light (a still-light stopwatch): no breathing. */
@@ -22,8 +22,14 @@ export function GlowCube({ color, pattern, still = false, size = 184, flashKey =
   flashes?: number;
   /** Change this number to play one ring of light. */
   ringKey?: number;
+  /** Called as each breath begins (breathing sounds keep in step with it). */
+  onBreath?: () => void;
 }) {
   const scale = useRef(new Animated.Value(SMALL)).current;
+  const onBreathRef = useRef(onBreath);
+  useEffect(() => {
+    onBreathRef.current = onBreath;
+  });
   const flash = useRef(new Animated.Value(0)).current;
   const ring = useRef(new Animated.Value(0)).current;
 
@@ -34,23 +40,39 @@ export function GlowCube({ color, pattern, still = false, size = 184, flashKey =
       return;
     }
     const ease = Easing.inOut(Easing.sin);
-    const steps: Animated.CompositeAnimation[] = [];
-    let level = 0;
-    for (const [target, seconds] of PATTERNS[pattern].segments) {
-      if (seconds <= 0) continue;
-      if (target === level) {
-        steps.push(Animated.delay(seconds * 1000)); // A hold.
-      } else {
-        steps.push(Animated.timing(scale, {
-          toValue: SMALL + (1 - SMALL) * target, duration: seconds * 1000, easing: ease, useNativeDriver: true,
-        }));
+    const breath = () => {
+      const steps: Animated.CompositeAnimation[] = [];
+      let level = 0;
+      for (const [target, seconds] of PATTERNS[pattern].segments) {
+        if (seconds <= 0) continue;
+        if (target === level) {
+          steps.push(Animated.delay(seconds * 1000)); // A hold.
+        } else {
+          steps.push(Animated.timing(scale, {
+            toValue: SMALL + (1 - SMALL) * target, duration: seconds * 1000, easing: ease, useNativeDriver: true,
+          }));
+        }
+        level = target;
       }
-      level = target;
-    }
-    scale.setValue(SMALL);
-    const loop = Animated.loop(Animated.sequence(steps));
-    loop.start();
-    return () => loop.stop();
+      return Animated.sequence(steps);
+    };
+    // One breath after another (not Animated.loop), so each start is known.
+    let current: Animated.CompositeAnimation | null = null;
+    let stopped = false;
+    const next = () => {
+      if (stopped) return;
+      scale.setValue(SMALL);
+      onBreathRef.current?.();
+      current = breath();
+      current.start(({ finished }) => {
+        if (finished) next();
+      });
+    };
+    next();
+    return () => {
+      stopped = true;
+      current?.stop();
+    };
   }, [pattern, still, scale]);
 
   useEffect(() => {

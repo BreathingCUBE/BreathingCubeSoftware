@@ -12,6 +12,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 
 import { GlowCube } from '@/components/GlowCube';
 import { Check } from '@/components/icons';
+import { playBreath, stopBreathSounds } from '@/lib/breathSound';
 import { confirmAction } from '@/lib/dialog';
 import { practiceState, type PracticeState } from '@/lib/practice';
 import { displayColor, formatClock } from '@/lib/protocol';
@@ -85,6 +86,11 @@ function Session({ routine, onSave }: { routine: Routine; onSave: (id: string, s
   };
 
   const shown = ended ?? state;
+  const breathing = shown.light === 'breathe' && !ended;
+  useEffect(() => {
+    if (!breathing) stopBreathSounds();
+  }, [breathing]);
+  useEffect(() => stopBreathSounds, []);
   const lightOpacity = ended ? 0.12 : shown.light === 'dim' ? 0.35 : 1;
   const [fade] = useState(() => new Animated.Value(1));
   useEffect(() => {
@@ -110,8 +116,9 @@ function Session({ routine, onSave }: { routine: Routine; onSave: (id: string, s
           <GlowCube
             color={displayColor(shown.color)}
             pattern={routine.pattern}
-            still={shown.light !== 'breathe' || !!ended}
+            still={!breathing}
             size={220}
+            onBreath={routine.breathSound ? () => playBreath(routine.pattern) : undefined}
           />
         </Animated.View>
         <View style={styles.readout} accessibilityLiveRegion="polite">

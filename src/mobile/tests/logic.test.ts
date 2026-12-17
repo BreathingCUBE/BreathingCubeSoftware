@@ -202,7 +202,7 @@ test('continue after timer: the time past the goal counts; without it the goal c
 
 import { readFileSync } from 'node:fs';
 
-import { PATTERNS, PATTERN_ORDER } from '../src/lib/routines.ts';
+import { PATTERNS, PATTERN_ORDER, breathPhases } from '../src/lib/routines.ts';
 
 const LP5814_TIME_MS = [0, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 1000, 2000, 4000, 6000, 8000];
 
@@ -220,12 +220,34 @@ test('every app breathing pattern is exactly what the cube firmware draws', () =
     }
     firmware.set(m[1], steps);
   }
-  assert.deepEqual([...firmware.keys()].sort(), [...PATTERN_ORDER].sort(), 'same pattern names in app and firmware');
+  // The firmware may know more (retired patterns stay, for modes already on a cube).
+  for (const name of PATTERN_ORDER) assert.ok(firmware.has(name), `${name}: the firmware draws it`);
   for (const name of PATTERN_ORDER) {
     assert.deepEqual(PATTERNS[name].segments, firmware.get(name), `${name}: same light steps`);
     assert.ok(PATTERNS[name].segments.length <= 4, `${name}: at most four LP5814 steps`);
     assert.ok(PATTERNS[name].why.length > 0 && PATTERNS[name].why.length <= 110, `${name}: a short reason`);
   }
+});
+
+test('breathing sounds keep the same time in the app and on the cube', () => {
+  const source = readFileSync(new URL('../../cube_idf/main/cube_app.c', import.meta.url), 'utf8');
+  const shape = /\[BREATH_\w+\]\s*=\s*\{"(\w+)",\s*\{[\d,\s]+\},\s*\{[\d,\s]+\},\s*(\d+),\s*(\d+)\}/g;
+  const firmware = new Map([...source.matchAll(shape)].map((m) => [m[1], { inhale: Number(m[2]) / 1000, exhale: Number(m[3]) / 1000 }]));
+  for (const name of PATTERN_ORDER) assert.deepEqual(breathPhases(name), firmware.get(name), `${name}: same breath in and out`);
+  assert.deepEqual(breathPhases('coherent'), { inhale: 5, exhale: 5 });
+  assert.deepEqual(breathPhases('energize'), { inhale: 2, exhale: 1 });
+});
+
+test('the breathing sounds setting is saved and sent to the cube', () => {
+  const r = { ...routine('a', 'Calm', '#6f00d6ff'), breathSound: true };
+  assert.equal(toDoc(r).breath_sound, true);
+  assert.equal(fromDoc('a', toDoc(r)).breathSound, true);
+  assert.equal(fromDoc('a', { name: 'Old', goal_time: 600 }).breathSound, false, 'older routines: off');
+  assert.equal(JSON.parse(modeFields(r)).sound, true);
+  assert.equal(JSON.parse(modeFields({ ...r, breathSound: false })).sound, false, 'always sent: a mode starts from the old slot');
+  // The longest command: a stopwatch with colour changes and sounds, a long name in 3-byte characters.
+  const longest = { ...routine('b', '冥想'.repeat(40), '#6f00d6ff'), mode: 'stopwatch' as const, colorEveryMinutes: 60, breathSound: true };
+  assert.ok(fitsCube(modeCommandBody({ slot: 4, fields: modeFields(longest) })), 'fits MAX_COMMAND_BYTES');
 });
 
 test('a session the cube finished by itself is saved at its goal time', () => {
@@ -315,12 +337,12 @@ test('mode sync: only what changed, everything after the cube changed, fill befo
 });
 
 test('mode commands carry the routine and fit the cube buffer', () => {
-  const r = { ...routine('a', '冥想'.repeat(40), '#6f00d6ff'), goalMinutes: 999, breatheMinutes: 999, pattern: 'triangle' as const };
+  const r = { ...routine('a', '冥想'.repeat(40), '#6f00d6ff'), goalMinutes: 999, breatheMinutes: 999, pattern: 'energize' as const };
   const body = modeCommandBody({ slot: 4, fields: modeFields(r) });
   assert.equal(body.cmd, 'mode');
   assert.equal(body.slot, 4);
   assert.equal(body.task_time, 59940);
-  assert.equal(body.pattern, 'triangle');
+  assert.equal(body.pattern, 'energize');
   assert.ok(fitsCube(body), 'longest mode command fits MAX_COMMAND_BYTES');
   assert.deepEqual(modeCommandBody({ slot: 2, fields: null }), { cmd: 'mode', slot: 2, clear: true });
   assert.equal(CUBE_SLOTS, 5);
@@ -548,4 +570,14 @@ test('shared goals use the account name, never the email itself', async () => {
   assert.equal(fullName('  Parry ', ' Zhuo '), 'Parry Zhuo', 'spaces trimmed');
   assert.equal(fullName('Mary-Jane', 'van  Dyke'), 'Mary-Jane van Dyke', 'kept as typed');
   assert.equal(fullName('Sam', ''), 'Sam');
+});
+
+test('routines saved with a retired breathing pattern get the closest one offered', () => {
+  const pattern = (name: string) => fromDoc('r', { name: 'x', goal_time: 600, pattern: name }).pattern;
+  assert.equal(pattern('sigh'), 'coherent');
+  assert.equal(pattern('exhale'), '478');
+  assert.equal(pattern('triangle'), 'box');
+  assert.equal(pattern('energize'), 'energize');
+  assert.equal(pattern('nonsense'), 'box');
+  assert.deepEqual(PATTERN_ORDER, ['coherent', 'box', '478', 'energize']);
 });

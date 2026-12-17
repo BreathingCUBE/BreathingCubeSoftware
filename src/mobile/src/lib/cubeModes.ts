@@ -128,6 +128,7 @@ export function modeFields(r: Routine): string {
     stopwatch: r.mode === 'stopwatch',
     colorEverySeconds: r.colorEveryMinutes * 60,
     stillLight: r.stillLight,
+    breathSound: r.breathSound,
   });
 }
 

@@ -11,7 +11,21 @@
 import { DEFAULT_COLOR, MAX_TASK_SECONDS, TASK_NAME_MAX, normalizeColor } from './protocol.ts';
 
 /** Keys are the names the cube firmware uses (cube_app.c BREATH_SHAPES). */
-export type BreathPattern = 'coherent' | 'sigh' | 'box' | '478' | 'exhale' | 'triangle' | 'energize';
+export type BreathPattern = 'coherent' | 'box' | '478' | 'energize';
+
+/**
+ * Patterns the app no longer offers (removed 2026-12-14), and what routines
+ * that used them become. The cube firmware still knows them, so modes
+ * already on a cube keep working until the app syncs them.
+ */
+const RETIRED_PATTERNS: Record<string, BreathPattern> = { sigh: 'coherent', exhale: '478', triangle: 'box' };
+
+/** A stored pattern name as one the app offers ('box' if unknown). */
+export function patternOf(name: unknown): BreathPattern {
+  if (typeof name !== 'string') return 'box';
+  if (name in PATTERNS) return name as BreathPattern;
+  return RETIRED_PATTERNS[name] ?? 'box';
+}
 
 export interface PatternInfo {
   label: string; // picker card
@@ -28,46 +42,51 @@ export interface PatternInfo {
 }
 
 export const PATTERNS: Record<BreathPattern, PatternInfo> = {
+  // Key 'coherent' kept: it is the name stored in routines and sent to the cube.
   coherent: {
-    label: 'Coherent', title: 'Coherent breathing', detail: 'In 6 · out 6',
-    why: 'Everyday calm. About 5 breaths a minute, the pace most studied for heart rate variability.',
-    // 6/6 rather than 5.5/5.5: the cube's LED chip has no 5.5 s step.
-    segments: [[1, 6], [0, 6]],
-  },
-  sigh: {
-    label: 'Sigh', title: 'Cyclic sighing', detail: 'In 2 · top-up 1 · out 6',
-    why: 'A quick reset when stressed. Lifted mood the most in a 2023 Stanford study.',
-    segments: [[0.7, 2], [1, 1], [0, 6]],
+    label: 'Resonant', title: 'Resonant breathing', detail: 'In 5 · out 5',
+    why: 'Anxiety disorders; building stress resilience; emotional regulation.',
+    // The LED chip has no 5 s step: 4 s + 1 s each way, at an even pace.
+    segments: [[0.8, 4], [1, 1], [0.2, 4], [0, 1]],
   },
   box: {
     label: 'Box', title: 'Box breathing', detail: 'In 4 · hold 4 · out 4 · hold 4',
-    why: 'Steady focus under pressure. An even rhythm that is easy to keep.',
+    why: 'Acute stress; pre-performance anxiety; moments requiring immediate composure.',
     segments: [[1, 4], [1, 4], [0, 4], [0, 4]],
   },
   '478': {
     label: '4-7-8', title: '4-7-8 breathing', detail: 'In 4 · hold 7 · out 8',
-    why: 'Winding down for sleep. Popular, though there is little research on it.',
+    why: 'Calm nervous system and winding down for sleep.',
     segments: [[1, 4], [1, 6], [1, 1], [0, 8]], // 7 s hold = 6 + 1 on the LED chip
   },
-  exhale: {
-    label: 'Long exhale', title: 'Long exhale', detail: 'In 4 · out 8',
-    why: 'Settling nerves. Like 4-7-8 but with no hold, so easier for most people.',
-    segments: [[1, 4], [0, 8]],
-  },
-  triangle: {
-    label: 'Triangle', title: 'Triangle breathing', detail: 'In 4 · hold 4 · out 4',
-    why: 'A gentler box for beginners: no hold with empty lungs.',
-    segments: [[1, 4], [1, 4], [0, 4]],
-  },
   energize: {
-    label: 'Energize', title: 'Energizing breath', detail: 'In 4 · out 2',
-    why: 'A gentle wake-up: longer in than out. Weaker evidence; stop if light-headed.',
-    segments: [[1, 4], [0, 2]],
+    label: 'Energize', title: 'Energize', detail: 'In 2 · out 1',
+    why: 'A faster breathing rhythm intended to promote alertness and mental focus.',
+    segments: [[1, 2], [0, 1]],
   },
 };
 
-/** Order in the picker: everyday first, special purposes after. */
-export const PATTERN_ORDER: BreathPattern[] = ['coherent', 'sigh', 'box', '478', 'exhale', 'triangle', 'energize'];
+/**
+ * Seconds breathing in (any hold after it included) and breathing out (and
+ * any hold after that): when the breathing sounds play. The cube times its
+ * tones the same way (cube_app.c inhale_ms / exhale_ms; a unit test checks).
+ */
+export function breathPhases(pattern: BreathPattern): { inhale: number; exhale: number } {
+  let level = 0;
+  let inhale = 0;
+  let total = 0;
+  let out = false;
+  for (const [target, seconds] of PATTERNS[pattern].segments) {
+    if (target < level) out = true;
+    if (!out) inhale += seconds;
+    total += seconds;
+    level = target;
+  }
+  return { inhale, exhale: total - inhale };
+}
+
+/** Order in the picker. */
+export const PATTERN_ORDER: BreathPattern[] = ['coherent', 'box', '478', 'energize'];
 
 /** A day counts as done once a routine reaches this many seconds (the 2-minute habit). */
 export const DONE_SECONDS = 120;
@@ -96,6 +115,8 @@ export interface Routine {
   colorEveryMinutes: number;
   /** Stopwatch: a steady light instead of the breathing pattern. */
   stillLight: boolean;
+  /** A soft tone as each breath in and out begins (on the cube, or the phone in phone mode). */
+  breathSound: boolean;
   createdAt: string; // ISO, used for ordering
   /** Shared with up to 3 others (goals/{goalId} in Firestore); missing = just yours. */
   goalId?: string;
@@ -112,6 +133,7 @@ export interface RoutineDoc {
   mode?: RoutineMode; // missing = timer (routines saved before stopwatch mode)
   color_every?: number; // seconds
   still_light?: boolean;
+  breath_sound?: boolean;
   created_at: string;
   /** null after leaving a shared goal (a merged save would otherwise keep the old id). */
   goal_id?: string | null;
@@ -130,12 +152,13 @@ export function normalizeRoutine(r: Routine): Routine {
     name: (r.name ?? '').slice(0, TASK_NAME_MAX),
     goalMinutes,
     breatheMinutes: clampInt(r.breatheMinutes, 0, goalMinutes),
-    pattern: r.pattern in PATTERNS ? r.pattern : 'box',
+    pattern: patternOf(r.pattern),
     color: /^#[0-9a-f]{8}$/.test(normalizeColor(r.color ?? '')) ? normalizeColor(r.color) : DEFAULT_COLOR,
     continueAfter: r.continueAfter !== false,
     mode: r.mode === 'stopwatch' ? 'stopwatch' : 'timer',
     colorEveryMinutes: COLOR_EVERY_CHOICES.includes(r.colorEveryMinutes) ? r.colorEveryMinutes : DEFAULT_COLOR_EVERY_MINUTES,
     stillLight: r.stillLight === true,
+    breathSound: r.breathSound === true,
     goalId: typeof r.goalId === 'string' && r.goalId ? r.goalId : undefined,
   };
 }
@@ -144,7 +167,7 @@ export function normalizeRoutine(r: Routine): Routine {
 export function newRoutine(id: string, createdAt: string, name = ''): Routine {
   return {
     id, name, mode: 'timer', goalMinutes: 2, breatheMinutes: 2, pattern: 'box', color: DEFAULT_COLOR, continueAfter: true,
-    colorEveryMinutes: DEFAULT_COLOR_EVERY_MINUTES, stillLight: false, createdAt,
+    colorEveryMinutes: DEFAULT_COLOR_EVERY_MINUTES, stillLight: false, breathSound: false, createdAt,
   };
 }
 
@@ -165,6 +188,7 @@ export function toDoc(r: Routine): RoutineDoc {
     mode: n.mode,
     color_every: n.colorEveryMinutes * 60,
     still_light: n.stillLight,
+    breath_sound: n.breathSound,
     created_at: n.createdAt,
     goal_id: n.goalId ?? null,
   };
@@ -177,12 +201,13 @@ export function fromDoc(id: string, d: Partial<RoutineDoc>): Routine {
     name: typeof d.name === 'string' ? d.name : '',
     goalMinutes: goal / 60,
     breatheMinutes: (Number(d.breathe_time) || 0) / 60,
-    pattern: (d.pattern as BreathPattern) ?? 'box',
+    pattern: patternOf(d.pattern),
     color: typeof d.color === 'string' ? d.color : DEFAULT_COLOR,
     continueAfter: d.continue_after !== false,
     mode: d.mode === 'stopwatch' ? 'stopwatch' : 'timer',
     colorEveryMinutes: d.color_every === undefined ? DEFAULT_COLOR_EVERY_MINUTES : (Number(d.color_every) || 0) / 60,
     stillLight: d.still_light === true,
+    breathSound: d.breath_sound === true,
     createdAt: typeof d.created_at === 'string' ? d.created_at : '',
     goalId: typeof d.goal_id === 'string' ? d.goal_id : undefined,
   });
@@ -211,6 +236,7 @@ export function presetsToRoutines(
       mode: 'timer',
       colorEveryMinutes: DEFAULT_COLOR_EVERY_MINUTES,
       stillLight: false,
+      breathSound: false,
       createdAt: new Date(now + i).toISOString(),
     });
   });
@@ -218,6 +244,10 @@ export function presetsToRoutines(
 
 /** A stopwatch with a steady light: no breathing animation. */
 export const showsStillLight = (r: Pick<Routine, 'mode' | 'stillLight'>) => r.mode === 'stopwatch' && r.stillLight;
+
+/** Does the light breathe at all (so breathing sounds apply)? */
+export const breathes = (r: Pick<Routine, 'mode' | 'stillLight' | 'breatheMinutes'>) =>
+  r.mode === 'stopwatch' ? !r.stillLight : r.breatheMinutes > 0;
 
 /** The line under the routine name on home. */
 export function routineSubtitle(r: Pick<Routine, 'mode' | 'stillLight' | 'pattern'>): string {

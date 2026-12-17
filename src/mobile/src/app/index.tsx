@@ -21,6 +21,7 @@ import { slotViews } from '@/components/CubeModes';
 import { EditPage } from '@/components/EditPage';
 import { HomePage } from '@/components/HomePage';
 import { StatsPage } from '@/components/StatsPage';
+import { unlockBreathSound } from '@/lib/breathSound';
 import { takenColors } from '@/lib/cubeModes';
 import { showMessage } from '@/lib/dialog';
 import { loadCelebratedToday, loadHints, saveCelebratedToday, saveHints, type Hints } from '@/lib/prefs';
@@ -276,7 +277,10 @@ function Pages() {
                 onCreate={create}
                 onJoin={() => router.push('/join')}
                 sendRoutine={cube.sendRoutine}
-                onPractice={cube.paired ? undefined : (id) => router.push({ pathname: '/practice', params: { r: id } })}
+                onPractice={cube.paired ? undefined : (id) => {
+                  unlockBreathSound(); // Inside the tap, so the browser lets the tones play.
+                  router.push({ pathname: '/practice', params: { r: id } });
+                }}
                 cubeModes={cubeModes}
                 activeSlot={activeSlot}
                 putOnCube={cube.putOnCube}

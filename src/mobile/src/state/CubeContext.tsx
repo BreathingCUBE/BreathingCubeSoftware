@@ -776,6 +776,7 @@ export function CubeProvider({ children }: { children: React.ReactNode }) {
       stopwatch: routine.mode === 'stopwatch',
       colorEverySeconds: routine.colorEveryMinutes * 60,
       stillLight: routine.stillLight,
+      breathSound: routine.breathSound,
     });
     const sent = JSON.parse(command) as { task_name: string; task_time: number };
     tracker.current.setColor(routine.color);

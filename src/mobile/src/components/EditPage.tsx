@@ -8,7 +8,7 @@
 
 import { router } from 'expo-router';
 import { useEffect, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, TextInput, View, type ScrollViewInstance } from 'react-native';
+import { Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View, type ScrollViewInstance } from 'react-native';
 
 import { SwapSheet, type SlotView } from '@/components/CubeModes';
 import { Check, Chevron } from '@/components/icons';
@@ -19,7 +19,7 @@ import { confirmAction } from '@/lib/dialog';
 import { PALETTE, PALETTE_NAMES, TASK_NAME_MAX, displayColor, normalizeColor } from '@/lib/protocol';
 import { useCube } from '@/state/CubeContext';
 import {
-  COLOR_EVERY_CHOICES, MAX_GOAL_MINUTES, MIN_GOAL_MINUTES, PATTERNS, PATTERN_ORDER, displayName, showsStillLight,
+  COLOR_EVERY_CHOICES, MAX_GOAL_MINUTES, MIN_GOAL_MINUTES, PATTERNS, PATTERN_ORDER, breathes, displayName, showsStillLight,
   type BreathPattern, type Routine, type RoutineMode,
 } from '@/lib/routines';
 import { colors, type } from '@/theme';
@@ -42,6 +42,8 @@ export interface EditProps {
 export function EditPage(props: EditProps) {
   const { routine, compact, onChange, onDelete, onCreate, onDone, slots } = props;
   const pad = compact ? 10 : 16;
+  // The cube plays them; without one, only the browser can (phone mode).
+  const canPlaySound = useCube().paired || Platform.OS === 'web';
   const [cubeNote, setCubeNote] = useState('');
   const [swapOpen, setSwapOpen] = useState(false);
   useEffect(() => setCubeNote(''), [routine?.id]);
@@ -73,7 +75,7 @@ export function EditPage(props: EditProps) {
   const cubeHelp = cubeNote || (onCube
     ? onlyMode
       ? 'Mode 1 of your cube, and its only one: add another before taking this off.'
-      : `Mode ${cubeSlot + 1} of ${CUBE_SLOTS}${slots?.[cubeSlot]?.active ? ', active now' : ''}. To switch modes, tap the cube once on the table, then tap its top.`
+      : `Mode ${cubeSlot + 1} of ${CUBE_SLOTS}${slots?.[cubeSlot]?.active ? ', active now' : ''}. To switch modes, start it, pick the cube up and tap it to change modes, then tap it on the table twice to start that one.`
     : used >= CUBE_SLOTS
       ? `Your cube holds ${CUBE_SLOTS} modes: turning this on asks which one to replace.`
       : `${used} of ${CUBE_SLOTS} modes on your cube. Turn on to pick it on the cube.`);
@@ -199,6 +201,7 @@ export function EditPage(props: EditProps) {
                   onChange={(p) => onChange(p === STILL ? { stillLight: true } : { stillLight: false, pattern: p })}
                 />
               </Section>
+              {canPlaySound && breathes(routine) ? <SoundRow pad={pad} routine={routine} onChange={onChange} /> : null}
             </>
           ) : (
           <>
@@ -231,20 +234,15 @@ export function EditPage(props: EditProps) {
             <PatternPicker value={routine.pattern} onChange={(p) => p !== STILL && onChange({ pattern: p })} />
           </Section>
 
-          <Pressable
+          {canPlaySound && breathes(routine) ? <SoundRow pad={pad} routine={routine} onChange={onChange} /> : null}
+
+          <CheckRow
+            pad={pad}
+            label="Continue after timer"
+            help="On: half glow and keep counting, like a stopwatch. Off: the light fades out at the end."
+            checked={routine.continueAfter}
             onPress={() => onChange({ continueAfter: !routine.continueAfter })}
-            style={[styles.section, styles.check, { paddingVertical: pad - 4 }]}
-            accessibilityRole="checkbox"
-            accessibilityState={{ checked: routine.continueAfter }}
-          >
-            <View style={{ flex: 1, gap: 4 }}>
-              <Text style={styles.rowText}>Continue after timer</Text>
-              <Text style={styles.help}>On: half glow and keep counting, like a stopwatch. Off: the light fades out at the end.</Text>
-            </View>
-            <View style={[styles.box, routine.continueAfter && { backgroundColor: colors.text, borderColor: colors.text }]}>
-              {routine.continueAfter ? <Check color="#000000" size={11} /> : null}
-            </View>
-          </Pressable>
+          />
           </>
           )}
 
@@ -548,6 +546,39 @@ function AccountRow({ pad }: { pad: number }) {
       </View>
       <View style={{ transform: [{ rotate: '-90deg' }] }}>
         <Chevron direction="down" />
+      </View>
+    </Pressable>
+  );
+}
+
+function SoundRow({ pad, routine, onChange }: { pad: number; routine: Routine; onChange: (patch: Partial<Routine>) => void }) {
+  return (
+    <CheckRow
+      pad={pad}
+      label="Breathing sounds"
+      help="A soft tone as each breath begins: higher to breathe in, lower to breathe out. Follow it with your eyes closed."
+      checked={routine.breathSound}
+      onPress={() => onChange({ breathSound: !routine.breathSound })}
+    />
+  );
+}
+
+function CheckRow({ pad, label, help, checked, onPress }: {
+  pad: number; label: string; help: string; checked: boolean; onPress: () => void;
+}) {
+  return (
+    <Pressable
+      onPress={onPress}
+      style={[styles.section, styles.check, { paddingVertical: pad - 4 }]}
+      accessibilityRole="checkbox"
+      accessibilityState={{ checked }}
+    >
+      <View style={{ flex: 1, gap: 4 }}>
+        <Text style={styles.rowText}>{label}</Text>
+        <Text style={styles.help}>{help}</Text>
+      </View>
+      <View style={[styles.box, checked && { backgroundColor: colors.text, borderColor: colors.text }]}>
+        {checked ? <Check color="#000000" size={11} /> : null}
       </View>
     </Pressable>
   );

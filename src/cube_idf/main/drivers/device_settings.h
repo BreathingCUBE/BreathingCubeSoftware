@@ -22,11 +22,11 @@
 typedef enum {
     BREATH_BOX = 0,        // "box":      in 4, hold 4, out 4, hold 4
     BREATH_478 = 1,        // "478":      in 4, hold 7, out 8
-    BREATH_COHERENT = 2,   // "coherent": in 6, out 6 (5.5 is not possible with LP5814 timing steps)
+    BREATH_COHERENT = 2,   // "coherent": resonant, in 5, out 5 (4 s + 1 s steps on the LP5814)
     BREATH_SIGH = 3,       // "sigh":     in 2 + top-up in 1, out 6 (cyclic sighing)
     BREATH_EXHALE = 4,     // "exhale":   in 4, out 8
     BREATH_TRIANGLE = 5,   // "triangle": in 4, hold 4, out 4
-    BREATH_ENERGIZE = 6,   // "energize": in 4, out 2
+    BREATH_ENERGIZE = 6,   // "energize": in 2, out 1
     BREATH_PATTERN_COUNT,
 } breath_pattern_t;
 
@@ -45,6 +45,7 @@ typedef struct {
     bool stopwatch;                    // Count up with no goal until a double tap (timer when false).
                                        // breathe_time 0 = still light, else breathe throughout.
     uint32_t color_every;              // Stopwatch: seconds between colour changes; 0 = never.
+    bool breath_sound;                 // A soft tone on each breath in and out (the app's "Breathing sounds").
 } device_settings_t;
 
 // ---- Mode slots: up to MODE_SLOTS routines stored on the cube ----
@@ -62,6 +63,7 @@ typedef struct {
     bool continue_after;
     bool stopwatch;
     uint32_t color_every;
+    bool breath_sound;
 } mode_slot_t;
 
 typedef struct {

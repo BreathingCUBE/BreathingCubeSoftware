@@ -148,6 +148,7 @@ static void payload_clear(settings_payload_t *payload)
     payload->continue_state = FIELD_ABSENT;
     payload->stopwatch_state = FIELD_ABSENT;
     payload->color_every_state = FIELD_ABSENT;
+    payload->sound_state = FIELD_ABSENT;
 }
 
 static bool make_focus(cube_command_t *cmd, char *error, size_t error_size)
@@ -300,6 +301,16 @@ static void read_payload(const cJSON *obj, settings_payload_t *payload)
             payload->continue_state = FIELD_VALID;
         } else {
             payload->continue_state = FIELD_WRONG_TYPE;
+        }
+    }
+
+    const cJSON *sound = cJSON_GetObjectItemCaseSensitive(obj, "sound");
+    if (sound != NULL) {
+        if (cJSON_IsBool(sound)) {
+            payload->breath_sound = cJSON_IsTrue(sound);
+            payload->sound_state = FIELD_VALID;
+        } else {
+            payload->sound_state = FIELD_WRONG_TYPE;
         }
     }
 

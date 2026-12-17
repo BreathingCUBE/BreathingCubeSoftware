@@ -157,6 +157,7 @@ typedef struct {
     mode_select_t msel;
     bool msel_report;             // A tap report came this pass (any kind).
     bool msel_finger_tap;         // ... and it may be a finger tap.
+    bool hand_paused;             // Lift to choose: a finger tap paused the session.
     bool glow_on;                 // The selection glow is lit.
     int64_t glow_off_at_ms;       // Power the LED chip down then (0 = not waiting).
 
@@ -215,6 +216,7 @@ static void slot_to_settings(const mode_slot_t *slot, device_settings_t *s)
     s->continue_after = slot->continue_after;
     s->stopwatch = slot->stopwatch;
     s->color_every = slot->color_every;
+    s->breath_sound = slot->breath_sound;
 }
 
 static void settings_to_slot(const device_settings_t *s, mode_slot_t *slot)
@@ -228,6 +230,7 @@ static void settings_to_slot(const device_settings_t *s, mode_slot_t *slot)
     slot->continue_after = s->continue_after;
     slot->stopwatch = s->stopwatch;
     slot->color_every = s->color_every;
+    slot->breath_sound = s->breath_sound;
 }
 
 // Make cube.settings the active slot's routine (and save it, so the legacy
@@ -622,9 +625,11 @@ static void led_feedback(const uint8_t rgbw[4])
 // The phone app's breathing patterns, as LP5814 shapes. The LED moves
 // through five levels (percent of the colour) with timing codes between them
 // (LP5814_TIME_MS: 11 = 1 s, 12 = 2 s, 13 = 4 s, 14 = 6 s, 15 = 8 s). The
-// LP5814 has no 5.5 s step, so "coherent" is 6 s in, 6 s out. The phone app
+// LP5814 has no 5 s step, so "coherent" (resonant, 5 in, 5 out) takes 4 s +
+// 1 s each way, at an even pace. The phone app
 // (src/mobile/src/lib/routines.ts, PATTERNS) draws the same shapes; a unit
-// test there checks that both lists have the same names.
+// test there checks them. Sigh, exhale and triangle are no longer offered by
+// the app (2026-12-14) but stay here for modes already stored on a cube.
 typedef struct {
     const char *name;        // JSON "pattern" value
     uint8_t levels[5];
@@ -636,11 +641,11 @@ typedef struct {
 static const breath_shape_t BREATH_SHAPES[BREATH_PATTERN_COUNT] = {
     [BREATH_BOX]      = {"box",      {0, 100, 100, 0, 0},   {13, 13, 13, 13}, 8000, 8000},   // 4 in, 4 hold, 4 out, 4 hold
     [BREATH_478]      = {"478",      {0, 100, 100, 100, 0}, {13, 14, 11, 15}, 11000, 8000},  // 4 in, 6+1 hold, 8 out
-    [BREATH_COHERENT] = {"coherent", {0, 100, 0, 0, 0},     {14, 14, 0, 0},   6000, 6000},   // 6 in, 6 out
+    [BREATH_COHERENT] = {"coherent", {0, 80, 100, 20, 0},   {13, 11, 13, 11}, 5000, 5000},   // resonant: 5 in, 5 out
     [BREATH_SIGH]     = {"sigh",     {0, 70, 100, 0, 0},    {12, 11, 14, 0},  3000, 6000},   // 2 in, 1 top-up in, 6 out
     [BREATH_EXHALE]   = {"exhale",   {0, 100, 0, 0, 0},     {13, 15, 0, 0},   4000, 8000},   // 4 in, 8 out
     [BREATH_TRIANGLE] = {"triangle", {0, 100, 100, 0, 0},   {13, 13, 13, 0},  8000, 4000},   // 4 in, 4 hold, 4 out
-    [BREATH_ENERGIZE] = {"energize", {0, 100, 0, 0, 0},     {13, 12, 0, 0},   4000, 2000},   // 4 in, 2 out
+    [BREATH_ENERGIZE] = {"energize", {0, 100, 0, 0, 0},     {12, 11, 0, 0},   2000, 1000},   // 2 in, 1 out
 };
 
 static const breath_shape_t *current_breath_shape(void)
@@ -963,7 +968,7 @@ static void play_session_end_sound(void)
 static void start_breath_cues(void)
 {
     cube.breath_cue_inhale = true;
-    cube.breath_cue_scheduled = SOUNDS_ENABLED && BREATH_CUES_ENABLED;
+    cube.breath_cue_scheduled = SOUNDS_ENABLED && BREATH_CUES_ENABLED && cube.settings.breath_sound;
     cube.next_breath_cue_ms = ticks_ms();
 }
 
@@ -1065,11 +1070,52 @@ static void start_session(void)
                  current_breath_shape()->name, (unsigned long)goal,
                  cube.settings.continue_after ? "continue" : "stop");
     }
+    cube.hand_paused = false;
+    if (LIFT_SELECT_ENABLED && cube.lsm6dsl_ok) {
+        mode_select_watch_lift(&cube.msel, ticks_ms());   // Lift soon to choose another mode.
+    }
     comm_state_changed();
+}
+
+// Lifted just after the start: finger taps now count. Nothing shows yet:
+// holding the cube to double tap it (to stop) looks the same.
+static void on_lifted(void)
+{
+    ESP_LOGI(TAG, "Lifted: a finger tap now changes the mode");
+    event_log_add("lifted", cube.modes.active);
+    set_tap_threshold(TAP_THRESHOLD_SELECTING);
+}
+
+// The first finger tap in the hand: the session waits while a mode is chosen.
+static void pause_for_choice(void)
+{
+    ESP_LOGI(TAG, "Choosing a mode in the hand: session paused");
+    cube.hand_paused = true;
+    pomodoro_reset(&cube.timer);           // Starts again once the mode is confirmed.
+    pomodoro_disable_reminder(&cube.timer);
+    cube.breath_cue_scheduled = false;
+    cube.restore_lights_at_ms = 0;
+    cube.led_manual = false;   // Start the glow fresh (the session light used animation mode).
+}
+
+// Tapped on the table twice: the mode shown is confirmed and the session
+// starts again in it (start_session saves the choice and watches for another lift).
+static void confirm_hand_selection(void)
+{
+    ESP_LOGI(TAG, "Double drop: mode %u confirmed", cube.modes.active + 1);
+    cube.mode = MODE_RESET;   // Not logged: it ran only for a moment.
+    start_session();
+}
+
+// Lifted, but no mode chosen: back to normal taps (the session never paused).
+static void end_lift_watch(void)
+{
+    set_tap_threshold(TAP_THRESHOLD);
 }
 
 static void reset_session(void)
 {
+    close_mode_selection(false);   // Stopped while watching for a lift (or choosing).
     if (cube.mode == MODE_START) {
         // Ended by hand (or the app). With "continue" this includes the
         // stopwatch time past the goal.
@@ -1555,6 +1601,29 @@ static void process_drop_report(int64_t now)
             event_log_add("drop tilted deg", (int32_t)tilt);
             return;
         }
+        if (mode_select_in_hand(&cube.msel)) {
+            if (cube.msel.changed) {
+                // A mode was chosen: tapping the cube on the table twice
+                // confirms it and starts the session in it.
+                mode_select_landed(&cube.msel, now);
+                if (cube.tap_waiting_for_second && now - cube.first_tap_ms <= DROP_WINDOW_MS) {
+                    cube.tap_waiting_for_second = false;
+                    event_log_add("double drop confirms mode", cube.modes.active);
+                    confirm_hand_selection();
+                    return;
+                }
+                ESP_LOGI(TAG, "First drop after choosing: tap once more to confirm");
+                cube.tap_waiting_for_second = true;
+                cube.first_tap_ms = now;
+                tap_blink(cube.settings.RGBW);   // The glow comes back if no second tap follows.
+                return;
+            }
+            // Nothing chosen (held to double tap, say): an ordinary tap on
+            // the table, and watching for a lift goes on.
+            ESP_LOGI(TAG, "Landed with no mode chosen: an ordinary drop");
+            mode_select_put_back(&cube.msel, now);
+            set_tap_threshold(TAP_THRESHOLD);
+        }
         // A drop ends mode switching.
         finish_mode_switch();
         if (mode_select_selecting(&cube.msel)) {
@@ -1589,7 +1658,7 @@ static void process_drop_report(int64_t now)
         return;
     }
 
-    if (MODE_SELECT_ENABLED) {
+    if (MODE_SELECT_ENABLED || LIFT_SELECT_ENABLED) {
         // Not a drop. After a first drop or while selecting, it may be a
         // finger tap (mode_select.c decides), unless it is a landing still ringing.
         if (mode_select_active(&cube.msel) && now - cube.last_landing_ms >= LANDING_RINGING_MS) {
@@ -1670,13 +1739,28 @@ static void process_mode_select(void)
         open_mode_selection();
         break;
     case MODE_SELECT_NEXT:
+        if (mode_select_in_hand(&cube.msel) && !cube.hand_paused) {
+            pause_for_choice();
+        }
         show_next_mode();
         break;
     case MODE_SELECT_ENDED:
+        if (cube.hand_paused) {
+            // Chosen in the hand but not confirmed: nothing starts (the
+            // session ran only for a moment, so it is not logged).
+            cube.hand_paused = false;
+            cube.mode = MODE_RESET;
+        }
         close_mode_selection(true);   // No tap for a while: the mode shown is selected.
         break;
     case MODE_SELECT_DISARMED:
         set_tap_threshold(TAP_THRESHOLD);
+        break;
+    case MODE_SELECT_LIFTED:
+        on_lifted();
+        break;
+    case MODE_SELECT_WATCH_OVER:
+        end_lift_watch();
         break;
     default:
         break;
@@ -1784,7 +1868,7 @@ static void process_tap_events(void)
     if (cube.tap_waiting_for_second && now - cube.first_tap_ms >= FIRST_TAP_WINDOW_MS) {
         cube.tap_waiting_for_second = false;
         event_log_add("tap window expired", (int32_t)(now - cube.first_tap_ms));
-        if (mode_select_selecting(&cube.msel)) {
+        if (mode_select_selecting(&cube.msel) && cube.glow_on) {
             show_mode_glow();   // Selection is open: keep its glow.
         } else {
             restore_session_lights();
@@ -1931,6 +2015,14 @@ static bool apply_payload(device_settings_t *s, const settings_payload_t *payloa
         ESP_LOGW(TAG, "- Ignored stopwatch (must be true or false)");
     }
 
+    // --- sound (a tone on each breath in and out) ---
+    if (payload->sound_state == FIELD_VALID) {
+        s->breath_sound = payload->breath_sound;
+        strlcat(applied, applied[0] ? ", sound" : "sound", sizeof(applied));
+    } else if (payload->sound_state != FIELD_ABSENT) {
+        ESP_LOGW(TAG, "- Ignored sound (must be true or false)");
+    }
+
     // --- color_every (seconds between stopwatch colour changes; 0 = off) ---
     if (payload->color_every_state == FIELD_VALID && payload->color_every >= 0 &&
         payload->color_every <= UINT32_MAX) {
@@ -1949,11 +2041,13 @@ static bool apply_payload(device_settings_t *s, const settings_payload_t *payloa
     ESP_LOGI(TAG, "  task = %s, RGBW [%u, %u, %u, %u], goal %lu s", s->task, c[0], c[1], c[2], c[3],
              (unsigned long)s->stopWatchPresetTime);
     if (s->breathe_time == BREATHE_WHOLE_SESSION) {
-        ESP_LOGI(TAG, "  breathe whole session, pattern %s, continue %s",
-                 BREATH_SHAPES[s->breath_pattern].name, s->continue_after ? "yes" : "no");
+        ESP_LOGI(TAG, "  breathe whole session, pattern %s, continue %s, sound %s",
+                 BREATH_SHAPES[s->breath_pattern].name, s->continue_after ? "yes" : "no",
+                 s->breath_sound ? "on" : "off");
     } else {
-        ESP_LOGI(TAG, "  breathe %lu s, pattern %s, continue %s", (unsigned long)s->breathe_time,
-                 BREATH_SHAPES[s->breath_pattern].name, s->continue_after ? "yes" : "no");
+        ESP_LOGI(TAG, "  breathe %lu s, pattern %s, continue %s, sound %s", (unsigned long)s->breathe_time,
+                 BREATH_SHAPES[s->breath_pattern].name, s->continue_after ? "yes" : "no",
+                 s->breath_sound ? "on" : "off");
     }
     return true;
 }
@@ -2043,6 +2137,7 @@ static void apply_mode_command(const cube_command_t *cmd, char *result, size_t r
         s.continue_after = false;
         s.stopwatch = false;
         s.color_every = 0;
+        s.breath_sound = false;
     }
     ESP_LOGI(TAG, "Mode slot %u:", index + 1);
     if (!apply_payload(&s, &cmd->payload)) {
@@ -2085,7 +2180,7 @@ static bool submit_command(const cube_command_t *cmd)
 static bool physical_input_idle(void)
 {
     return !(cube.lsm6dsl_irq_pending || cube.tap_waiting_for_second || cube.usb_irq_pending ||
-             mode_select_active(&cube.msel));
+             mode_select_busy(&cube.msel));
 }
 
 static bool remote_commands_ready(void)

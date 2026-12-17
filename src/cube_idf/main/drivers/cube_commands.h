@@ -30,15 +30,16 @@
 //     {"task_name":"Morning","task_time":120,"task_color":"#ffaa00ff",
 //      "breathe_time":120,"pattern":"box","continue":true}
 //       breathe_time  seconds of breathing guide, then still light
-//       pattern       "box" (4-4-4-4), "478" (4-7-8), "coherent" (6-6),
+//       pattern       "box" (4-4-4-4), "478" (4-7-8), "coherent" (resonant, 5-5),
 //                     "sigh" (2+1 in, 6 out), "exhale" (4-8), "triangle" (4-4-4),
-//                     "energize" (4-2)
+//                     "energize" (2-1)
 //       continue      true = keep glowing and counting after task_time
 //       stopwatch     true = count up with no goal (task_time and continue
 //                     are not used): breathe throughout, or still light
 //                     with breathe_time 0, until a double tap
 //       color_every   stopwatch: seconds between colour changes (the next
 //                     palette colour each time); 0 = keep one colour
+//       sound         true = a soft tone on each breath in and out
 //
 //   Modes and sessions (JSON only; any JSON command may carry "id":<int>,
 //   which the result echoes as " #<id>", e.g. "mode: ok #17"):
@@ -103,6 +104,8 @@ typedef struct {
     bool stopwatch;                 // Count up with no goal.
     field_state_t color_every_state;
     int64_t color_every;            // Seconds between colour changes (stopwatch). Checked (>= 0) when applied.
+    field_state_t sound_state;
+    bool breath_sound;              // A tone on each breath in and out.
 } settings_payload_t;
 
 typedef struct {

@@ -27,6 +27,7 @@ static const device_settings_t DEFAULT_SETTINGS = {
     .breathe_time = BREATHE_WHOLE_SESSION,
     .breath_pattern = BREATH_BOX,
     .continue_after = false,
+    .breath_sound = false,
 };
 
 void device_settings_copy_text(char *dest, size_t dest_size, const char *src)
@@ -127,6 +128,12 @@ void device_settings_load(device_settings_t *settings)
         settings->color_every = 0;
         complete = false;
     }
+    if (nvs_get_u8(nvs, "bsound", &value) == ESP_OK && value <= 1) {
+        settings->breath_sound = value == 1;
+    } else {
+        settings->breath_sound = false;
+        complete = false;
+    }
     nvs_close(nvs);
 
     if (complete) {
@@ -142,7 +149,8 @@ void device_settings_load(device_settings_t *settings)
 // Stored as one NVS blob with a format number, so a future layout change can
 // tell old data apart instead of misreading it.
 // 1: before stopwatch mode (slots without stopwatch / color_every).
-#define MODES_FORMAT  2
+// 2: before breathing sounds (slots without breath_sound).
+#define MODES_FORMAT  3
 
 typedef struct {
     uint8_t format;
@@ -192,6 +200,57 @@ static bool load_modes_v1(nvs_handle_t nvs, mode_slots_t *modes)
         n->continue_after = o->continue_after;
         n->stopwatch = false;
         n->color_every = 0;
+        n->breath_sound = false;
+    }
+    return true;
+}
+
+// Format 2, read once to keep a cube's modes when its firmware is updated.
+typedef struct {
+    bool used;
+    char task[SETTINGS_TASK_MAX_LEN];
+    uint32_t goal;
+    uint32_t breathe_time;
+    uint8_t rgbw[4];
+    uint8_t breath_pattern;
+    bool continue_after;
+    bool stopwatch;
+    uint32_t color_every;
+} mode_slot_v2_t;
+
+typedef struct {
+    uint8_t format;
+    struct {
+        uint8_t active;
+        uint32_t version;
+        mode_slot_v2_t slots[MODE_SLOTS];
+    } modes;
+} stored_modes_v2_t;
+
+// Format 2 data -> current layout (breathing sounds off). false if it isn't format 2.
+static bool load_modes_v2(nvs_handle_t nvs, mode_slots_t *modes)
+{
+    stored_modes_v2_t old;
+    size_t len = sizeof(old);
+    if (nvs_get_blob(nvs, "modes", &old, &len) != ESP_OK || len != sizeof(old) || old.format != 2 ||
+        old.modes.active >= MODE_SLOTS) {
+        return false;
+    }
+    modes->active = old.modes.active;
+    modes->version = old.modes.version;
+    for (int i = 0; i < MODE_SLOTS; i++) {
+        const mode_slot_v2_t *o = &old.modes.slots[i];
+        mode_slot_t *n = &modes->slots[i];
+        n->used = o->used;
+        memcpy(n->task, o->task, sizeof(n->task));
+        n->goal = o->goal;
+        n->breathe_time = o->breathe_time;
+        memcpy(n->rgbw, o->rgbw, sizeof(n->rgbw));
+        n->breath_pattern = o->breath_pattern;
+        n->continue_after = o->continue_after;
+        n->stopwatch = o->stopwatch;
+        n->color_every = o->color_every;
+        n->breath_sound = false;
     }
     return true;
 }
@@ -209,7 +268,7 @@ void mode_slots_load(mode_slots_t *modes, const device_settings_t *current)
         bool migrated = false;
         if (ok) {
             *modes = stored.modes;
-        } else if (load_modes_v1(nvs, &stored.modes)) {
+        } else if (load_modes_v2(nvs, &stored.modes) || load_modes_v1(nvs, &stored.modes)) {
             *modes = stored.modes;
             ok = migrated = true;
         }
@@ -241,6 +300,7 @@ void mode_slots_load(mode_slots_t *modes, const device_settings_t *current)
     slot->continue_after = current->continue_after;
     slot->stopwatch = current->stopwatch;
     slot->color_every = current->color_every;
+    slot->breath_sound = current->breath_sound;
     modes->active = 0;
     modes->version = 1;
     ESP_LOGW(TAG, "No mode slots saved; slot 1 = current settings.");
@@ -277,6 +337,7 @@ esp_err_t device_settings_save(const device_settings_t *settings)
     if (err == ESP_OK) err = nvs_set_u8(nvs, "continue", settings->continue_after ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_u8(nvs, "stopwatch", settings->stopwatch ? 1 : 0);
     if (err == ESP_OK) err = nvs_set_u32(nvs, "colevery", settings->color_every);
+    if (err == ESP_OK) err = nvs_set_u8(nvs, "bsound", settings->breath_sound ? 1 : 0);
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
 
