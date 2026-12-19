@@ -27,7 +27,9 @@ static inline esp_err_t cube_led_create(cube_led_t *led, i2c_master_bus_handle_t
 {
     uint8_t chip = LP5811_I2C_CHIP;
     lp5811_find(bus, &chip);  // Whichever version is fitted; else the expected one.
-    return lp5811_create(led, bus, chip, LP5811_BOOST_MV, LP5811_LED_CURRENT_UA);
+    const esp_err_t err = lp5811_create(led, bus, chip, LP5811_BOOST_MV, LP5811_LED_CURRENT_UA);
+    lp5811_set_enable_pin(led, PIN_LED_ENABLE);   // Powered off whenever the light is dark.
+    return err;
 }
 static inline bool cube_led_ping(cube_led_t *led) { return lp5811_ping(led); }
 static inline void cube_led_step_durations(const uint8_t levels[5], const uint16_t times_ms[4],
@@ -66,6 +68,9 @@ static inline esp_err_t cube_led_blink(cube_led_t *led, const uint8_t rgbw[4])
     return lp5811_blink(led, rgbw);
 }
 static inline void cube_led_log_state(cube_led_t *led, const char *what) { lp5811_log_state(led, what); }
+// R4: cut the chip's power (EN) once the light has gone dark; the next light powers it up.
+static inline bool cube_led_power_save(cube_led_t *led) { return lp5811_power_save(led); }
+static inline esp_err_t cube_led_power_off(cube_led_t *led) { return lp5811_power_off(led); }
 
 #else  // R3
 
@@ -140,5 +145,8 @@ static inline void cube_led_log_state(cube_led_t *led, const char *what)
     ESP_LOGI("lp5814", "%s: DEV_CONFIG3=0x%02X (auto bits %s), PWM W,B,G,R = %u,%u,%u,%u", what,
              config3, (config3 & 0x0F) == 0 ? "off" : "ON", pwm[0], pwm[1], pwm[2], pwm[3]);
 }
+// R3 has no EN pin on the LED driver.
+static inline bool cube_led_power_save(cube_led_t *led) { (void)led; return false; }
+static inline esp_err_t cube_led_power_off(cube_led_t *led) { return lp5814_stop_cmd(led); }
 
 #endif

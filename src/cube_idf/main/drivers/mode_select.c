@@ -8,16 +8,22 @@
 
 // ---- Finger taps (lift-and-place, measured there) ----
 // One tap gives 1-3 reports up to 30 ms apart; shaking or rattling gives a
-// stream 31-150 ms apart; deliberate taps came 320 ms or more apart. A tap
+// stream 31-150 ms apart; deliberate taps came 320 ms or more apart. On the R4
+// board (2026-12-17) the grip shifting while putting the cube down gave
+// reports 175-200 ms apart, and deliberate taps came 430 ms or more apart. A tap
 // counts once nothing else came for TAP_CONFIRM_MS, and only if the cube was
 // calm just before it (lift-and-place: taps 39-64 mg, jolts while shaking
 // 290-1165 mg; 2026-12-09: taps in a wobbling hand 57-221 mg).
 #define TAP_ECHO_MS          30
 #define TAP_CONFIRM_MS       50
-#define TAP_STREAM_MS        150
+#define TAP_STREAM_MS        250
 #define TAP_QUIET_MS         250
 #define TAP_CALM_MG          250.0f
 #define PRE_TAP_FROM         12     // The tilt before a tap: readings 12..3 back.
+// Watching for a lift: a finger tap on a cube already tilted this far is in
+// the hand, so it is the lift and the first tap at once (R4, 2026-12-17: taps
+// in the hand came 37-47 deg from upright; on the table it reads under 1).
+#define TAP_IN_HAND_TILT_DEG 15.0f
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -126,10 +132,12 @@ void mode_select_arm(mode_select_t *m, int64_t now)
     start_state(m, MODE_SELECT_ARMED, now);
 }
 
-void mode_select_watch_lift(mode_select_t *m, int64_t now)
+void mode_select_watch_lift(mode_select_t *m, int64_t now, int64_t landing_ms)
 {
     start_state(m, MODE_SELECT_WATCHING, now);
-    m->settle_until_ms = now + LIFT_SETTLE_MS;
+    // The start's landing rings for LIFT_SETTLE_MS after it landed; watching
+    // starts after the start blink, usually well past that.
+    m->settle_until_ms = landing_ms + LIFT_SETTLE_MS;
 }
 
 void mode_select_landed(mode_select_t *m, int64_t now)
@@ -157,11 +165,36 @@ void mode_select_put_back(mode_select_t *m, int64_t now)
 // straight back up (2026-12-13: it never got one, so the lift was missed)
 // counts once the landing has stopped ringing (LIFT_SETTLE_MS; that jolt
 // looked like a lift in the first double-drop try).
-static mode_select_event_t watch_lift(mode_select_t *m, int64_t now, bool report)
+static mode_select_event_t lifted(mode_select_t *m, int64_t now)
+{
+    m->state = MODE_SELECT_SELECTING;
+    m->in_hand = true;
+    m->since_ms = now;
+    m->last_activity_ms = now;
+    m->pending_tap_ms = -1;
+    // Picking it up jolts: no taps within LIFT_TAP_DELAY_MS of leaving the table.
+    const int64_t left = m->moving_since_ms >= 0 ? m->moving_since_ms : now;
+    m->stream_until_ms = left + LIFT_TAP_DELAY_MS;
+    return MODE_SELECT_LIFTED;
+}
+
+static mode_select_event_t watch_lift(mode_select_t *m, int64_t now, bool report, bool finger_tap,
+                                      float tilt_before, float shake_before)
 {
     if (now - m->watch_started_ms >= LIFT_WATCH_MS) {
         m->state = MODE_SELECT_OFF;
         return MODE_SELECT_WATCH_OVER;
+    }
+    if (report && finger_tap && now >= m->settle_until_ms && tilt_before >= TAP_IN_HAND_TILT_DEG &&
+        shake_before < TAP_CALM_MG) {
+        // Tapped while clearly held: lifted, and this tap counts (confirmed
+        // like any other, TAP_CONFIRM_MS on).
+        lifted(m, now);
+        m->stream_until_ms = -1;
+        m->pending_tap_ms = now;
+        m->tap_tilt_deg = tilt_before;
+        m->tap_shake_mg = shake_before;
+        return MODE_SELECT_LIFTED;
     }
     if (report) {
         m->moving_since_ms = -1;   // A landing or a knock on the table, not a lift.
@@ -181,13 +214,7 @@ static mode_select_event_t watch_lift(mode_select_t *m, int64_t now, bool report
     if (now - m->moving_since_ms < LIFT_MIN_MS) {
         return MODE_SELECT_NONE;
     }
-    m->state = MODE_SELECT_SELECTING;
-    m->in_hand = true;
-    m->since_ms = now;
-    m->last_activity_ms = now;
-    m->pending_tap_ms = -1;
-    m->stream_until_ms = now + LIFT_TAP_DELAY_MS;   // Picking it up jolts: no taps just yet.
-    return MODE_SELECT_LIFTED;
+    return lifted(m, now);
 }
 
 // In the hand. No mode chosen: put back down (standing upright and still
@@ -261,7 +288,7 @@ mode_select_event_t mode_select_update(mode_select_t *m, int64_t now, const floa
         if (report) {
             m->last_report_ms = now;
         }
-        return watch_lift(m, now, report);
+        return watch_lift(m, now, report, finger_tap, have_pre ? tilt_from_up_deg(pre) : 0.0f, shake_before);
     }
 
     const int64_t since_report = now - m->last_report_ms;
@@ -272,6 +299,10 @@ mode_select_event_t mode_select_update(mode_select_t *m, int64_t now, const floa
         } else if (since_report <= TAP_STREAM_MS || m->pending_tap_ms >= 0 || now < m->stream_until_ms) {
             m->pending_tap_ms = -1;   // Another report too soon: shaking or rattling.
             m->stream_until_ms = now + TAP_QUIET_MS;
+        } else if (m->in_hand && m->landed_ms >= 0 && now - m->landed_ms <= DROP_WINDOW_MS) {
+            // Set down to confirm (the first of the double drop): a knock on
+            // the table now is not a finger tap (R4, 2026-12-17: one changed
+            // the mode just before the confirming drop).
         } else if (finger_tap) {
             m->pending_tap_ms = now;
             m->tap_tilt_deg = have_pre ? tilt_from_up_deg(pre) : 99.0f;

@@ -6,9 +6,11 @@
 #include <math.h>
 #include <string.h>
 
+#include "driver/gpio.h"
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
+#include "esp_timer.h"
 
 static const char *TAG = "lp5811";
 
@@ -119,6 +121,9 @@ esp_err_t lp5811_create(lp5811_t *led, i2c_master_bus_handle_t bus, uint8_t chip
                         uint32_t boost_mv, uint32_t current_ua)
 {
     memset(led, 0, sizeof(*led));
+    led->en_pin = -1;        // None until lp5811_set_enable_pin().
+    led->powered = true;     // Without an EN pin it is always powered.
+    led->dark_at_ms = -1;
     for (uint8_t page = 0; page < 4; page++) {
         const i2c_device_config_t config = {
             .dev_addr_length = I2C_ADDR_BIT_LEN_7,
@@ -177,8 +182,13 @@ bool lp5811_ping(lp5811_t *led)
     return lp5811_read_regs(led, REG_CHIP_EN, &value, 1) == ESP_OK;
 }
 
+static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
+
 esp_err_t lp5811_start_cmd(lp5811_t *led)
 {
+    if (!led->powered) {
+        return ESP_ERR_INVALID_STATE;   // Nothing loaded: lp5811_init() first.
+    }
     return lp5811_write_reg(led, REG_CMD_START, CMD_START_VALUE);
 }
 
@@ -189,25 +199,87 @@ esp_err_t lp5811_stop_cmd(lp5811_t *led)
     led->glowing = false;
     led->breathing = false;
     memset(led->level, 0, sizeof(led->level));
+    led->dark_at_ms = now_ms();
+    if (!led->powered) {
+        return ESP_OK;   // Already off, and dark.
+    }
     return lp5811_write_reg(led, REG_CMD_STOP, CMD_STOP_VALUE);
 }
 
 esp_err_t lp5811_shutdown(lp5811_t *led)
 {
     const esp_err_t err = lp5811_stop_cmd(led);
-    ESP_RETURN_ON_ERROR(lp5811_write_reg(led, REG_CHIP_EN, 0x00), TAG, "chip off");
+    if (led->powered) {
+        ESP_RETURN_ON_ERROR(lp5811_write_reg(led, REG_CHIP_EN, 0x00), TAG, "chip off");
+    }
     return err;
+}
+
+// ---------- Power (EN pin) ----------
+
+static void set_en(lp5811_t *led, int level)
+{
+    gpio_hold_dis(led->en_pin);
+    gpio_set_level(led->en_pin, level);
+    gpio_hold_en(led->en_pin);   // Keeps the level through light sleep.
+}
+
+void lp5811_set_enable_pin(lp5811_t *led, int gpio)
+{
+    led->en_pin = gpio;
+    led->powered = true;
+}
+
+static void power_on(lp5811_t *led)
+{
+    if (led->en_pin < 0 || led->powered) {
+        return;
+    }
+    set_en(led, 1);
+    esp_rom_delay_us(2000);   // Boost and oscillator start (TI: about 1 ms).
+    led->powered = true;
+    led->ready = false;
+}
+
+esp_err_t lp5811_power_off(lp5811_t *led)
+{
+    esp_err_t err = ESP_OK;
+    if (led->powered) {
+        err = lp5811_shutdown(led);
+    }
+    led->ready = false;
+    led->glowing = false;
+    led->breathing = false;
+    memset(led->level, 0, sizeof(led->level));
+    led->dark_at_ms = -1;
+    if (led->en_pin >= 0 && led->powered) {
+        set_en(led, 0);
+        led->powered = false;
+        ESP_LOGI(TAG, "Powered off (EN low)");
+    }
+    return err;
+}
+
+bool lp5811_power_save(lp5811_t *led)
+{
+    if (led->en_pin < 0 || !led->powered || led->dark_at_ms < 0 || now_ms() < led->dark_at_ms) {
+        return false;
+    }
+    lp5811_power_off(led);
+    return true;
 }
 
 // ---------- Animations ----------
 
 esp_err_t lp5811_init(lp5811_t *led, uint8_t peak_current, bool exponential)
 {
+    power_on(led);
     const bool was_ready = led->ready;
     led->ready = false;
     led->glowing = false;
     led->breathing = false;
     memset(led->level, 0, sizeof(led->level));
+    led->dark_at_ms = now_ms();   // Stopped and blank until something is loaded.
     // Stop whatever is playing first (outputs off at once). Rewriting the
     // settings and steps of a running animation makes it jump for a moment
     // (a visible flicker), and Update_cmd would restart the old animation.
@@ -330,6 +402,7 @@ esp_err_t lp5811_breath(lp5811_t *led, const uint8_t rgbw[4], const uint8_t leve
     }
     led->glowing = false;
     led->breathing = true;
+    led->dark_at_ms = -1;   // Never fully dark (the floor), until stopped.
     return ESP_OK;
 }
 
@@ -377,6 +450,7 @@ esp_err_t lp5811_shape(lp5811_t *led, const uint8_t rgbw[4], const uint8_t level
                                               sizeof(block)),
                             TAG, "shape");
     }
+    led->dark_at_ms = -1;   // Lit while it plays (lp5811_blink() sets when it ends).
     led->glowing = false;
     return ESP_OK;
 }
@@ -426,6 +500,8 @@ esp_err_t lp5811_glow(lp5811_t *led, const uint8_t rgbw[4])
     ESP_RETURN_ON_ERROR(lp5811_start_cmd(led), TAG, "glow start");
     memcpy(led->level, to, sizeof(to));
     led->glowing = true;
+    const bool black = (to[0] | to[1] | to[2] | to[3]) == 0;
+    led->dark_at_ms = black ? now_ms() + LP5811_TIME_MS[fade] + 200 : -1;
     return ESP_OK;
 }
 
@@ -437,7 +513,9 @@ esp_err_t lp5811_blink(lp5811_t *led, const uint8_t rgbw[4])
     static const uint16_t times_ms[4] = {100, 150, 200, 250};
     ESP_RETURN_ON_ERROR(lp5811_init(led, LP5811_PEAK_CURRENT_MAX, true), TAG, "blink init");
     ESP_RETURN_ON_ERROR(lp5811_shape(led, rgbw, levels, times_ms, 1, 0), TAG, "blink set");
-    return lp5811_start_cmd(led);
+    ESP_RETURN_ON_ERROR(lp5811_start_cmd(led), TAG, "blink start");
+    led->dark_at_ms = now_ms() + 1500;   // About 0.7 s of blink, then dark.
+    return ESP_OK;
 }
 
 void lp5811_log_state(lp5811_t *led, const char *what)

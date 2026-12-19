@@ -126,6 +126,10 @@ typedef struct {
     lsm6dsl_t lsm6dsl;
     bool lsm6dsl_ok;
     battery_measurement_t battery;
+    bool battery_ok;               // The ADC is set up.
+    float battery_v;               // Smoothed battery voltage (0 = none yet).
+    int battery_percent;           // Sent to the app (-1 = none yet).
+    int64_t next_battery_ms;
     alarm_t alarm;
 
     // ---- Settings and timer ----
@@ -393,7 +397,7 @@ static void init_gpio(void)
         .intr_type = GPIO_INTR_DISABLE,
     };
     ESP_ERROR_CHECK(gpio_config(&battery_enable));
-    gpio_set_level(PIN_BATTERY_ENABLE, 1);
+    gpio_set_level(PIN_BATTERY_ENABLE, 0);   // On only while measuring (it drains ~0.2 mA).
 
 #ifdef PIN_LED_ENABLE
     // R4: the LED driver's EN pin. Held high through light sleep, so the
@@ -445,15 +449,72 @@ static bool init_led_driver(void)
     return true;
 }
 
-static void measure_battery_once(void)
+// ---- Battery ----
+
+// Charge left from a lithium-ion cell's resting voltage (typical curve).
+static int battery_percent_from_volts(float v)
 {
-    if (battery_measurement_init(&cube.battery, PIN_BATTERY_ADC, 10, 50) != ESP_OK) {
+    static const float curve[][2] = {
+        {3.30f, 0},  {3.60f, 5},  {3.69f, 10}, {3.73f, 20}, {3.77f, 30}, {3.80f, 40},
+        {3.84f, 50}, {3.87f, 60}, {3.95f, 70}, {4.02f, 80}, {4.11f, 90}, {4.20f, 100},
+    };
+    const int n = sizeof(curve) / sizeof(curve[0]);
+    if (v <= curve[0][0]) {
+        return 0;
+    }
+    for (int i = 1; i < n; i++) {
+        if (v <= curve[i][0]) {
+            const float f = (v - curve[i - 1][0]) / (curve[i][0] - curve[i - 1][0]);
+            return (int)(curve[i - 1][1] + f * (curve[i][1] - curve[i - 1][1]) + 0.5f);
+        }
+    }
+    return 100;
+}
+
+static void init_battery(void)
+{
+    // 8 readings 1 ms apart, the divider on only meanwhile.
+    cube.battery_ok = battery_measurement_init(&cube.battery, PIN_BATTERY_ADC, 8, 1) == ESP_OK;
+    if (!cube.battery_ok) {
         ESP_LOGE(TAG, "Battery ADC not available");
+    }
+    cube.battery_percent = -1;
+    cube.next_battery_ms = 0;   // Measure on the first loop pass.
+}
+
+// Plugged in or out: the voltage jumps (charging reads high), start afresh.
+static void battery_restart(void)
+{
+    cube.battery_v = 0.0f;
+    cube.next_battery_ms = ticks_ms() + 2000;   // Once the charger has settled.
+}
+
+static void process_battery(void)
+{
+    if (!cube.battery_ok || ticks_ms() < cube.next_battery_ms) {
         return;
     }
-    float volts;
-    if (battery_measure(&cube.battery, &volts) == ESP_OK) {
-        ESP_LOGI(TAG, "Battery voltage: %.2f V", volts);
+    cube.next_battery_ms = ticks_ms() + BATTERY_MEASURE_EVERY_MS;
+    gpio_set_level(PIN_BATTERY_ENABLE, 1);
+    sleep_ms(BATTERY_SETTLE_MS);
+    float volts = 0.0f;
+    const esp_err_t err = battery_measure(&cube.battery, &volts);
+    gpio_set_level(PIN_BATTERY_ENABLE, 0);
+    if (err != ESP_OK || volts < 2.5f || volts > 4.6f) {
+        ESP_LOGW(TAG, "Battery reading failed (%.2f V)", volts);
+        return;
+    }
+    const bool fresh = cube.battery_v <= 0.0f;
+    cube.battery_v = fresh ? volts : cube.battery_v + 0.3f * (volts - cube.battery_v);
+    int percent = battery_percent_from_volts(cube.battery_v);
+    if (!cube.usb_power_present && !fresh && cube.battery_percent >= 0 && percent > cube.battery_percent) {
+        percent = cube.battery_percent;   // On battery it only goes down.
+    }
+    if (percent != cube.battery_percent) {
+        ESP_LOGI(TAG, "Battery %.2f V (reading %.2f V): %d %%%s", cube.battery_v, volts, percent,
+                 cube.usb_power_present ? ", charging" : "");
+        cube.battery_percent = percent;
+        comm_state_changed();
     }
 }
 
@@ -489,7 +550,7 @@ static void controller_init(void)
     init_nvs();
     init_ids();
     init_gpio();
-    measure_battery_once();
+    init_battery();
     init_i2c();
     init_led_driver();
 
@@ -634,6 +695,7 @@ static void process_usb_sense(void)
     if (present) {
         schedule_event_dump();
     }
+    battery_restart();
     update_ble_power();
     comm_state_changed();   // "usb" is part of the status.
 }
@@ -1131,7 +1193,7 @@ static void start_session(void)
     }
     cube.hand_paused = false;
     if (LIFT_SELECT_ENABLED && cube.lsm6dsl_ok) {
-        mode_select_watch_lift(&cube.msel, ticks_ms());   // Lift soon to choose another mode.
+        mode_select_watch_lift(&cube.msel, ticks_ms(), cube.last_landing_ms);   // Lift soon to choose another mode.
     }
     comm_state_changed();
 }
@@ -2442,6 +2504,10 @@ static void publish_status(bool notify)
     cJSON_AddNumberToObject(status, "mv", cube.modes.version);
     cJSON_AddNumberToObject(status, "pending", (double)session_log_count());
     cJSON_AddBoolToObject(status, "clock", cube.clock_valid);
+    if (cube.battery_percent >= 0) {
+        cJSON_AddNumberToObject(status, "battery", cube.battery_percent);
+        cJSON_AddNumberToObject(status, "vbat", (int)(cube.battery_v * 1000.0f + 0.5f));
+    }
     if (cube.last_command_result[0] != '\0') {
         cJSON_AddStringToObject(status, "last", cube.last_command_result);
     }
@@ -2617,12 +2683,113 @@ static void loop_once(void)
     process_ble();
     process_event_dump();
     process_led_trace();
+    process_battery();
+    if (LIGHTS_ENABLED) {
+        cube_led_power_save(&cube.lp);   // R4: LED driver off while the light is dark.
+    }
+}
+
+// ---- Power test (POWER_TEST) ----
+
+static bool boot_button_down(void) { return gpio_get_level(PIN_BOOT_BUTTON) == 0; }
+
+// Until BOOT is pressed (and let go) or POWER_TEST_STAGE_MS passes.
+static void power_test_wait(void)
+{
+    const int64_t until = ticks_ms() + POWER_TEST_STAGE_MS;
+    while (ticks_ms() < until && !boot_button_down()) {
+        if (!cube.led_manual) {
+            process_breath_cues();   // Keeps the breath restarting, as in a session.
+        }
+        sleep_ms(10);
+    }
+    while (boot_button_down()) {
+        sleep_ms(10);
+    }
+    sleep_ms(50);
+}
+
+static void power_test_solid(const uint8_t rgbw[4])
+{
+    if (!cube.led_manual) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_init_manual(&cube.lp, false, 100));
+        cube.led_manual = true;
+    }
+    ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_set_rgbw(&cube.lp, rgbw));
+}
+
+static void power_test(void)
+{
+    const gpio_config_t boot = {.pin_bit_mask = 1ULL << PIN_BOOT_BUTTON, .mode = GPIO_MODE_INPUT,
+                                .pull_up_en = GPIO_PULLUP_ENABLE};
+    ESP_ERROR_CHECK(gpio_config(&boot));
+    static const struct { const char *name; uint8_t rgbw[4]; } solids[] = {
+        {"White LED full", {0, 0, 0, 255}}, {"Red LED full", {255, 0, 0, 0}},
+        {"Green LED full", {0, 255, 0, 0}}, {"Blue LED full", {0, 0, 255, 0}},
+        {"All four LEDs full", {255, 255, 255, 255}},
+    };
+    int stage = 1;
+    for (;;) {
+        ESP_LOGI(TAG, "POWER %d: idle, Bluetooth on, light off, LED driver ON (the old way)", stage++);
+        ble_manager_request_window("power test", 0);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_init_auto(&cube.lp, false));
+        cube.led_manual = false;
+        power_test_wait();
+
+        ESP_LOGI(TAG, "POWER %d: idle, Bluetooth on, light off, LED driver powered OFF (new)", stage++);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_power_off(&cube.lp));
+        cube.led_manual = false;
+        power_test_wait();
+
+        ESP_LOGI(TAG, "POWER %d: idle, Bluetooth off, light off, LED driver powered OFF", stage++);
+        ble_manager_stop_radio("power test");
+        power_test_wait();
+
+        for (size_t i = 0; i < sizeof(solids) / sizeof(solids[0]); i++) {
+            ESP_LOGI(TAG, "POWER %d: %s (Bluetooth off)", stage++, solids[i].name);
+            power_test_solid(solids[i].rgbw);
+            power_test_wait();
+        }
+
+        uint8_t rgbw[4];
+        session_rgbw(rgbw, 100);
+        ESP_LOGI(TAG, "POWER %d: session colour full [%d %d %d %d] (Bluetooth off)", stage++,
+                 rgbw[0], rgbw[1], rgbw[2], rgbw[3]);
+        power_test_solid(rgbw);
+        power_test_wait();
+
+        ESP_LOGI(TAG, "POWER %d: breathing, session colour and pattern (Bluetooth off)", stage++);
+        start_breath_cues();
+        start_breathing_lights();
+        power_test_wait();
+        cube.breath_cue_scheduled = false;
+
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_power_off(&cube.lp));
+        cube.led_manual = false;
+        ESP_LOGI(TAG, "POWER %d: light sleep (USB serial drops; press BOOT to wake)", stage++);
+        sleep_ms(100);
+        gpio_wakeup_enable(PIN_BOOT_BUTTON, GPIO_INTR_LOW_LEVEL);
+        const int64_t until = ticks_ms() + POWER_TEST_STAGE_MS;
+        while (ticks_ms() < until && !boot_button_down()) {
+            esp_sleep_enable_timer_wakeup(5ULL * 1000 * 1000);
+            esp_light_sleep_start();
+        }
+        gpio_wakeup_disable(PIN_BOOT_BUTTON);
+        while (boot_button_down()) {
+            sleep_ms(10);
+        }
+        ESP_LOGI(TAG, "POWER: sequence done, starting over");
+        esp_restart();
+    }
 }
 
 void cube_app_main(void)
 {
     controller_init();
     setup();
+    if (POWER_TEST) {
+        power_test();
+    }
     update_ble_power();
     while (true) {
         loop_once();

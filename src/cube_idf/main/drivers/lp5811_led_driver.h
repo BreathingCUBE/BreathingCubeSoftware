@@ -60,6 +60,9 @@ typedef struct {
     uint8_t level[4];                 // Its PWM codes, physical OUT0..3 (W, B, G, R).
     uint32_t fade_ms;                 // How long lp5811_glow() fades.
     bool breathing;                   // lp5811_breath() is what is loaded.
+    int en_pin;                       // GPIO on the chip's EN pin (-1 = none): low = powered off.
+    bool powered;                     // EN is high.
+    int64_t dark_at_ms;               // When the outputs are (or will be) dark; -1 = lit for now.
 } lp5811_t;
 
 // Which LP5811 version (A..D, chip address 0x14..0x17) answers on the bus.
@@ -81,6 +84,16 @@ bool      lp5811_ping(lp5811_t *led);         // Communication check, not chip i
 esp_err_t lp5811_start_cmd(lp5811_t *led);    // Start (or restart) the animations as set.
 esp_err_t lp5811_stop_cmd(lp5811_t *led);     // All outputs off at once.
 esp_err_t lp5811_shutdown(lp5811_t *led);     // Stop and disable (lowest power) until used again.
+
+// ---- Power (EN pin) ----
+// The GPIO driving EN (already configured as an output and high). With it,
+// lp5811_init() powers the chip up when needed and lp5811_power_off() cuts it.
+void      lp5811_set_enable_pin(lp5811_t *led, int gpio);
+// Stop and pull EN low: the chip draws next to nothing; settings are lost.
+esp_err_t lp5811_power_off(lp5811_t *led);
+// Call often: powers the chip off once its outputs have been dark a moment
+// (after a stop, a blink or a fade to black). Returns true if it did.
+bool      lp5811_power_save(lp5811_t *led);
 
 // ---- Animations ----
 // Enable and configure the chip: stopped, every output in autonomous mode.

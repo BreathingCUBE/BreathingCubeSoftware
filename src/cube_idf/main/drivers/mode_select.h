@@ -81,7 +81,7 @@ void mode_select_init(mode_select_t *m);
 void mode_select_arm(mode_select_t *m, int64_t now_ms);
 void mode_select_end(mode_select_t *m);
 // A session just started: watch for the cube being lifted.
-void mode_select_watch_lift(mode_select_t *m, int64_t now_ms);
+void mode_select_watch_lift(mode_select_t *m, int64_t now_ms, int64_t landing_ms);
 // In the hand, after a finger tap: the cube landed on the table (a drop).
 void mode_select_landed(mode_select_t *m, int64_t now_ms);
 // In the hand, no finger tap yet: the cube is back on the table; watch again.

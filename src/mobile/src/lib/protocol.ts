@@ -49,8 +49,10 @@ export interface CubeStatus {
   done?: boolean;
   usb?: boolean;
   last?: string;
-  /** Battery percent, 0..100. Not sent by the current firmware; the app hides the icon without it. */
+  /** Battery percent, 0..100 (reads high while charging on USB); the app hides the icon without it. */
   battery?: number;
+  /** Battery voltage, mV. */
+  vbat?: number;
   /** Routine settings the cube is using (firmware with routine support). */
   breathe?: number;
   pattern?: string;

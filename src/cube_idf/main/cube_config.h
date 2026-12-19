@@ -19,6 +19,7 @@
 #define PIN_SPEAKER            10
 #define PIN_BATTERY_ADC        1
 #define PIN_BATTERY_ENABLE     5    // Drive high to connect the battery divider.
+#define PIN_BOOT_BUTTON        9    // BOOT button (pulled up). Only the power test uses it.
 #else
 // ---- Pins (board R4) ----
 #define PIN_BATTERY_ADC        0    // AIn_BatteryV: battery through the 10k/12k divider.
@@ -203,6 +204,21 @@ typedef enum {
 #define PLACE_AFTER_LANDING_MS      150
 #define PLACE_REST_MS               1500
 #define LIFT_CHOSEN_IDLE_MS         5000
+
+// ---- Power test ----
+// 1 = instead of the normal app, step through fixed power states (Bluetooth,
+// each LED colour, breathing, light sleep) for reading a USB power meter.
+// Press BOOT to go to the next state (or wait POWER_TEST_STAGE_MS).
+#define POWER_TEST                  0
+#define POWER_TEST_STAGE_MS         3600000   // Only BOOT moves on.
+
+// ---- Battery ----
+// Measured every BATTERY_MEASURE_EVERY_MS through the 10k/12k divider (R3 and
+// R4), switched on only while reading. Sent to the app as "battery" (percent)
+// and "vbat" (mV). On battery the percent only goes down (the LEDs' load
+// makes the voltage wobble); on USB it is charging and reads high.
+#define BATTERY_MEASURE_EVERY_MS    60000
+#define BATTERY_SETTLE_MS           5     // After switching the divider on.
 
 // ---- Low power ----
 // Light sleep only runs on battery. While USB power is present the chip stays
