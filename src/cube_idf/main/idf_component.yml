@@ -1,0 +1,8 @@
+dependencies:
+  idf:
+    version: ">=5.3.0"
+  # ESP-IDF 6.0 moved cJSON out of the core; 5.x has it built in.
+  espressif/cjson:
+    version: "*"
+    rules:
+      - if: "idf_version >=6.0"

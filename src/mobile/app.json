@@ -1,0 +1,71 @@
+{
+  "expo": {
+    "name": "Breathing Cube",
+    "slug": "breathing-cube",
+    "scheme": "breathingcube",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "backgroundColor": "#000000",
+    "ios": {
+      "supportsTablet": false,
+      "bundleIdentifier": "com.breathingcube.app",
+      "infoPlist": {
+        "NSBluetoothAlwaysUsageDescription": "Breathing Cube uses Bluetooth to send your routines to your cube and to save the sessions you do on it.",
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "com.breathingcube.app",
+      "softwareKeyboardLayoutMode": "pan",
+      "adaptiveIcon": {
+        "backgroundColor": "#000000",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false,
+      "permissions": [
+        "android.permission.BLUETOOTH",
+        "android.permission.BLUETOOTH_ADMIN",
+        "android.permission.BLUETOOTH_CONNECT"
+      ]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "output": "single",
+      "name": "Breathing Cube",
+      "themeColor": "#000000"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-status-bar",
+      [
+        "react-native-ble-plx",
+        {
+          "isBackgroundEnabled": false,
+          "neverForLocation": true,
+          "modes": [
+            "central"
+          ],
+          "bluetoothAlwaysPermission": "Breathing Cube uses Bluetooth to send your routines to your cube and to save the sessions you do on it."
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "51a20a34-61fd-4dcc-8956-29a4fa05e4ce"
+      }
+    },
+    "owner": "parryzhuo"
+  }
+}
