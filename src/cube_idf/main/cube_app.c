@@ -2746,7 +2746,7 @@ static void loop_once(void)
     process_event_dump();
     process_led_trace();
     process_battery();
-    if (LIGHTS_ENABLED) {
+    if (LIGHTS_ENABLED && LED_POWER_SAVE) {
         cube_led_power_save(&cube.lp);   // R4: LED driver off while the light is dark.
     }
 }

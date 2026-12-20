@@ -205,6 +205,12 @@ typedef enum {
 #define PLACE_REST_MS               1500
 #define LIFT_CHOSEN_IDLE_MS         5000
 
+// ---- LED driver power (R4) ----
+// 1 = pull the LP5811's EN low whenever the light is dark (about 7 mA less).
+// Off: on R4 board 2 (2026-12-19) taps stopped working with it on (INT1
+// fired with TAP_SRC = 0x00; IMU I2C reads were fine). Cause not found yet.
+#define LED_POWER_SAVE              0
+
 // ---- Power test ----
 // 1 = instead of the normal app, step through fixed power states (Bluetooth,
 // each LED colour, breathing, light sleep) for reading a USB power meter.
