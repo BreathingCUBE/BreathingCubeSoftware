@@ -129,6 +129,7 @@ typedef struct {
     bool battery_ok;               // The ADC is set up.
     float battery_v;               // Smoothed battery voltage (0 = none yet).
     int battery_percent;           // Sent to the app (-1 = none yet).
+    int battery_unplugged;         // Last percent measured on battery (-1 = none since boot).
     int64_t next_battery_ms;
     alarm_t alarm;
 
@@ -471,6 +472,44 @@ static int battery_percent_from_volts(float v)
     return 100;
 }
 
+// One battery reading, the divider on only meanwhile. False if it failed.
+static bool read_battery_volts(float *volts)
+{
+    gpio_set_level(PIN_BATTERY_ENABLE, 1);
+    sleep_ms(BATTERY_SETTLE_MS);
+    *volts = 0.0f;
+    const esp_err_t err = battery_measure(&cube.battery, volts);
+    gpio_set_level(PIN_BATTERY_ENABLE, 0);
+    return err == ESP_OK && *volts >= 2.5f && *volts <= 6.0f;
+}
+
+// Over-voltage: everything off (session, light, sound, Bluetooth: deep sleep
+// stops them all), then wake in BATTERY_OVERVOLT_RECHECK_MS to measure again.
+// led_ready: the LED driver is set up (a red blink first says why it is dark).
+static void battery_overvolt_shutdown(float volts, bool led_ready)
+{
+    ESP_LOGE(TAG, "BATT OVERVOLTAGE %.3f V (limit %.2f V): shutting everything off. Unplug USB, "
+             "the charger may be broken.", volts, BATTERY_OVERVOLT_V);
+    event_log_add("battery overvoltage mV", (int)(volts * 1000.0f));
+    if (LIGHTS_ENABLED && led_ready) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_blink(&cube.lp, (const uint8_t[4]){255, 0, 0, 0}));
+        sleep_ms(800);
+        ESP_ERROR_CHECK_WITHOUT_ABORT(cube_led_power_off(&cube.lp));
+    }
+#ifdef PIN_LED_ENABLE
+    gpio_hold_dis(PIN_LED_ENABLE);
+    gpio_set_level(PIN_LED_ENABLE, 0);   // LED driver unpowered.
+    gpio_hold_en(PIN_LED_ENABLE);
+#endif
+    gpio_set_level(PIN_SPEAKER, 0);
+    gpio_hold_en(PIN_SPEAKER);
+    gpio_set_level(PIN_BATTERY_ENABLE, 0);
+    gpio_hold_en(PIN_BATTERY_ENABLE);
+    gpio_deep_sleep_hold_en();           // Keep those levels through deep sleep.
+    esp_sleep_enable_timer_wakeup((uint64_t)BATTERY_OVERVOLT_RECHECK_MS * 1000);
+    esp_deep_sleep_start();
+}
+
 static void init_battery(void)
 {
     // 8 readings 1 ms apart, the divider on only meanwhile.
@@ -478,7 +517,21 @@ static void init_battery(void)
     if (!cube.battery_ok) {
         ESP_LOGE(TAG, "Battery ADC not available");
     }
+    // Pins held low by an over-voltage shutdown: free them again.
+    gpio_deep_sleep_hold_dis();
+#ifdef PIN_LED_ENABLE
+    gpio_hold_dis(PIN_LED_ENABLE);
+    gpio_set_level(PIN_LED_ENABLE, 1);
+#endif
+    gpio_hold_dis(PIN_SPEAKER);
+    gpio_hold_dis(PIN_BATTERY_ENABLE);
+    // Before anything else starts (Bluetooth, the light): still over-voltage?
+    float volts;
+    if (cube.battery_ok && read_battery_volts(&volts) && volts > BATTERY_OVERVOLT_V) {
+        battery_overvolt_shutdown(volts, false);
+    }
     cube.battery_percent = -1;
+    cube.battery_unplugged = -1;
     cube.next_battery_ms = 0;   // Measure on the first loop pass.
 }
 
@@ -494,21 +547,27 @@ static void process_battery(void)
     if (!cube.battery_ok || ticks_ms() < cube.next_battery_ms) {
         return;
     }
-    cube.next_battery_ms = ticks_ms() + BATTERY_MEASURE_EVERY_MS;
-    gpio_set_level(PIN_BATTERY_ENABLE, 1);
-    sleep_ms(BATTERY_SETTLE_MS);
-    float volts = 0.0f;
-    const esp_err_t err = battery_measure(&cube.battery, &volts);
-    gpio_set_level(PIN_BATTERY_ENABLE, 0);
-    if (err != ESP_OK || volts < 2.5f || volts > 4.6f) {
+    cube.next_battery_ms = ticks_ms() + (cube.usb_power_present ? BATTERY_USB_EVERY_MS : BATTERY_MEASURE_EVERY_MS);
+    float volts;
+    if (!read_battery_volts(&volts)) {
         ESP_LOGW(TAG, "Battery reading failed (%.2f V)", volts);
         return;
+    }
+    if (volts > BATTERY_OVERVOLT_V) {
+        battery_overvolt_shutdown(volts, true);   // Does not return.
     }
     const bool fresh = cube.battery_v <= 0.0f;
     cube.battery_v = fresh ? volts : cube.battery_v + 0.3f * (volts - cube.battery_v);
     int percent = battery_percent_from_volts(cube.battery_v);
     if (!cube.usb_power_present && !fresh && cube.battery_percent >= 0 && percent > cube.battery_percent) {
         percent = cube.battery_percent;   // On battery it only goes down.
+    }
+    if (!cube.usb_power_present && percent != cube.battery_unplugged) {
+        cube.battery_unplugged = percent;   // Kept while charging: what was left.
+    }
+    if (BATTERY_WATCH) {
+        ESP_LOGI(TAG, "BATT v=%.3f avg=%.3f pct=%d usb=%d", volts, cube.battery_v, percent,
+                 cube.usb_power_present);
     }
     if (percent != cube.battery_percent) {
         ESP_LOGI(TAG, "Battery %.2f V (reading %.2f V): %d %%%s", cube.battery_v, volts, percent,
@@ -2507,6 +2566,9 @@ static void publish_status(bool notify)
     if (cube.battery_percent >= 0) {
         cJSON_AddNumberToObject(status, "battery", cube.battery_percent);
         cJSON_AddNumberToObject(status, "vbat", (int)(cube.battery_v * 1000.0f + 0.5f));
+    }
+    if (cube.battery_unplugged >= 0) {
+        cJSON_AddNumberToObject(status, "battery_unplugged", cube.battery_unplugged);
     }
     if (cube.last_command_result[0] != '\0') {
         cJSON_AddStringToObject(status, "last", cube.last_command_result);

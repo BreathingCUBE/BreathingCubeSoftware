@@ -52,6 +52,21 @@ export function Plus({ color = colors.muted, size = 26 }: { color?: string; size
   );
 }
 
+/** Small lightning bolt (charging), from two triangles. */
+export function Bolt({ color = colors.muted }: { color?: string }) {
+  const tri = (dir: 'down' | 'up') => ({
+    width: 0, height: 0, borderLeftWidth: 3, borderRightWidth: 3,
+    borderLeftColor: 'transparent', borderRightColor: 'transparent',
+    ...(dir === 'down' ? { borderTopWidth: 7, borderTopColor: color } : { borderBottomWidth: 7, borderBottomColor: color }),
+  });
+  return (
+    <View style={{ width: 8, height: 12 }}>
+      <View style={[tri('down'), { position: 'absolute', left: 2, top: 0, transform: [{ skewX: '-20deg' }] }]} />
+      <View style={[tri('up'), { position: 'absolute', left: 0, top: 5, transform: [{ skewX: '-20deg' }] }]} />
+    </View>
+  );
+}
+
 /** Battery outline with a fill for 0..100 percent. */
 export function Battery({ percent, color = colors.muted }: { percent: number; color?: string }) {
   const p = Math.max(0, Math.min(100, percent));

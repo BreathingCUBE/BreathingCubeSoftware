@@ -16,7 +16,7 @@ import {
 } from 'react-native';
 
 import { ModeStrip, SwapSheet, slotViews } from '@/components/CubeModes';
-import { Battery, Check, Chevron, Plus } from '@/components/icons';
+import { Battery, Bolt, Check, Chevron, Plus } from '@/components/icons';
 import { GlowCube } from '@/components/GlowCube';
 import { slotOf, type CubeModes } from '@/lib/cubeModes';
 import { displayColor } from '@/lib/protocol';
@@ -33,6 +33,10 @@ export interface HomeProps {
   index: number;
   onIndexChange: (i: number) => void;
   battery: number | null;
+  /** The cube is on USB power (its battery is charging). */
+  charging: boolean;
+  /** What was left when it was last on battery (null = unknown). */
+  batteryUnplugged: number | null;
   statsHintSeen: boolean;
   editHintSeen: boolean;
   onOpenStats: () => void;
@@ -55,6 +59,19 @@ export interface HomeProps {
 }
 
 type SendPhase = { id: string; phase: 'sending' | 'sent' } | null;
+
+/** Tapped battery text: on USB the live reading is the charger's, so say what was left instead. */
+export function batteryText(percent: number, charging: boolean, unplugged: number | null): string {
+  if (!charging) return `${Math.round(percent)}%`;
+  return unplugged !== null ? `Charging · ${Math.round(unplugged)}% when unplugged` : 'Charging';
+}
+
+function batteryLabel(percent: number, charging: boolean, unplugged: number | null): string {
+  if (!charging) return `Cube battery ${Math.round(percent)} percent`;
+  return unplugged !== null
+    ? `Cube charging. ${Math.round(unplugged)} percent when it was unplugged`
+    : 'Cube charging';
+}
 
 export function HomePage(props: HomeProps) {
   const { width, routines, index, onIndexChange } = props;
@@ -153,10 +170,13 @@ export function HomePage(props: HomeProps) {
             onPress={() => setShowBattery((v) => !v)}
             style={styles.battery}
             accessibilityRole="button"
-            accessibilityLabel={`Cube battery ${Math.round(props.battery)} percent`}
+            accessibilityLabel={batteryLabel(props.battery, props.charging, props.batteryUnplugged)}
           >
-            {showBattery ? <Text style={styles.batteryText}>{Math.round(props.battery)}%</Text> : null}
-            <Battery percent={props.battery} />
+            {showBattery ? (
+              <Text style={styles.batteryText}>{batteryText(props.battery, props.charging, props.batteryUnplugged)}</Text>
+            ) : null}
+            {props.charging ? <Bolt /> : null}
+            <Battery percent={props.charging && props.batteryUnplugged !== null ? props.batteryUnplugged : props.battery} />
           </Pressable>
         ) : null}
       </View>

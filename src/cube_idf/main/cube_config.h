@@ -219,6 +219,20 @@ typedef enum {
 // makes the voltage wobble); on USB it is charging and reads high.
 #define BATTERY_MEASURE_EVERY_MS    60000
 #define BATTERY_SETTLE_MS           5     // After switching the divider on.
+// Over-voltage protection (always on): a lithium cell must never go above
+// 4.2 V, so a reading over BATTERY_OVERVOLT_V means the charger is broken (R4
+// board 1 put USB's 5 V on the battery line). While on USB (charging, the only
+// time it can happen) the cube measures every BATTERY_USB_EVERY_MS. On a bad
+// reading it shuts everything off: the session, light, sound and Bluetooth,
+// then deep sleep (a short red blink first says why it went dark). It wakes
+// every BATTERY_OVERVOLT_RECHECK_MS to measure again, before anything else
+// starts, and only starts normally once the battery reads safe. It cannot stop the charger itself (no
+// control pin): unplug USB.
+#define BATTERY_OVERVOLT_V          4.30f
+#define BATTERY_USB_EVERY_MS        10000
+#define BATTERY_OVERVOLT_RECHECK_MS 60000
+// 1 = log every reading as a "BATT" line, for tools/battery_watch.py.
+#define BATTERY_WATCH               0
 
 // ---- Low power ----
 // Light sleep only runs on battery. While USB power is present the chip stays

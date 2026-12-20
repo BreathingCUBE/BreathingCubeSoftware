@@ -53,6 +53,8 @@ export interface CubeStatus {
   battery?: number;
   /** Battery voltage, mV. */
   vbat?: number;
+  /** Last percent the cube measured on battery (kept while charging, so the app can show what was left). */
+  battery_unplugged?: number;
   /** Routine settings the cube is using (firmware with routine support). */
   breathe?: number;
   pattern?: string;

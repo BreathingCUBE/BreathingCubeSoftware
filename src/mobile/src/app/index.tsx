@@ -270,6 +270,8 @@ function Pages() {
                 index={Math.min(index, routines.length)}
                 onIndexChange={setIndex}
                 battery={typeof cube.status?.battery === 'number' ? cube.status.battery : null}
+                charging={cube.status?.usb === true}
+                batteryUnplugged={typeof cube.status?.battery_unplugged === 'number' ? cube.status.battery_unplugged : null}
                 statsHintSeen={hints.stats}
                 editHintSeen={hints.edit}
                 onOpenStats={() => goTo(STATS)}
